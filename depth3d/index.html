@@ -113,7 +113,7 @@
       <summary>Controls and tips</summary>
       <p><b>In the headset:</b> point and pull the trigger on the buttons and seek bar under the image.<br>
       Right trigger (not on a button): play/pause<br>
-      Hold left trigger: move the image · Hold left grip: rotate it<br>
+      Hold left trigger: move the image · Hold left grip: turn it like you're holding it<br>
       Sliders under the buttons: point, hold the trigger and drag (image size, depth strength)<br>
       Right stick ←/→: previous/next · ↑/↓: depth strength<br>
       Left stick ↑/↓: push away/pull closer · ←/→: pop-out<br>
@@ -255,7 +255,103 @@ const WORKER_SRC = String.raw`
 let T = null;
 const loaded = {}, ups = {};
 let noBatch = false, noBatchUp = false;
-async function ensureT(m) { if (!T) { T = await import(m.tjsUrl); T.env.allowLocalModels = false; } }
+// Some exported upscaler models carry shape hints (value_info) that label tensors after the upscale step
+// with the input's height/width names. ONNX Runtime trusts those names when it plans memory, tries to reuse
+// an input-sized buffer for the upscaled result, and stops with "Shape mismatch attempting to re-use buffer".
+// The fix is made in place and keeps the byte length: each graph-level value_info entry is moved to field 9,
+// which ONNX reserves and every parser skips, and the graph outputs' dimension names get a capital first
+// letter so they no longer match the input's. Running it twice changes nothing.
+function pbVarint(b, p) {
+  let v = 0, mul = 1, x;
+  do { if (p >= b.length) throw new Error('truncated model file'); x = b[p++]; v += (x & 127) * mul; mul *= 128; } while (x & 128);
+  return [v, p];
+}
+// calls fn(field, tagPos, start, end) for every length-delimited field between start and end
+function pbFields(b, start, end, fn) {
+  let p = start;
+  while (p < end) {
+    const tagPos = p; let tag;
+    [tag, p] = pbVarint(b, p);
+    const field = Math.floor(tag / 8), wt = tag % 8;
+    if (wt === 2) { let len; [len, p] = pbVarint(b, p); if (p + len > end) throw new Error('bad model file'); fn(field, tagPos, p, p + len); p += len; }
+    else if (wt === 0) { [, p] = pbVarint(b, p); }
+    else if (wt === 1) p += 8;
+    else if (wt === 5) p += 4;
+    else throw new Error('bad model file');
+  }
+  if (p !== end) throw new Error('bad model file');
+}
+function fixOnnxShapes(b) {
+  const hints = [], names = [];
+  pbFields(b, 0, b.length, (f, t, s, e) => {
+    if (f !== 7) return; // ModelProto.graph
+    pbFields(b, s, e, (gf, gt, gs, ge) => {
+      if (gf === 13 && b[gt] === 0x6a) hints.push(gt); // GraphProto.value_info
+      if (gf !== 12) return; // GraphProto.output -> ValueInfoProto.type -> tensor_type -> shape -> dim -> dim_param
+      pbFields(b, gs, ge, (vf, vt, vs, ve) => { if (vf === 2) pbFields(b, vs, ve, (tf, tt, ts, te) => { if (tf === 1) pbFields(b, ts, te, (sf, st, ss, se) => {
+        if (sf === 2) pbFields(b, ss, se, (df, dt, ds, de) => { if (df === 1) pbFields(b, ds, de, (pf, pt, ps, pe) => {
+          if (pf === 2 && pe > ps && b[ps] >= 97 && b[ps] <= 122) names.push(ps);
+        }); });
+      }); }); });
+    });
+  });
+  // the whole file parsed cleanly, so it's safe to edit
+  for (const p of hints) b[p] = 0x4a;
+  for (const p of names) b[p] -= 32;
+  return { hints: hints.length, names: names.length };
+}
+function needsOnnxFix(url) { const u = String(url); return /swin2sr/i.test(u) && /\.onnx(\?|#|$)/i.test(u); }
+async function readAllBytes(res, onProgress) {
+  const total = +res.headers.get('content-length') || 0;
+  if (!res.body || !onProgress || !total) return new Uint8Array(await res.arrayBuffer());
+  const reader = res.body.getReader(), parts = []; let loaded = 0;
+  for (;;) {
+    const r = await reader.read();
+    if (r.done) break;
+    parts.push(r.value); loaded += r.value.byteLength;
+    onProgress({ status: 'progress', file: res.url, loaded: Math.min(loaded, total), total });
+  }
+  if (parts.length === 1) return parts[0];
+  const out = new Uint8Array(loaded); let o = 0;
+  for (const c of parts) { out.set(c, o); o += c.byteLength; }
+  return out;
+}
+let onnxFixLog = null, onnxFixProgress = null;
+// same headers, body fixed on first read (nothing is read if only the headers are looked at)
+function fixedResponse(res, fromNetwork) {
+  let used = false;
+  const body = new ReadableStream({
+    async pull(ctrl) {
+      if (used) return; used = true;
+      try {
+        const bytes = await readAllBytes(res, fromNetwork ? onnxFixProgress : null);
+        try { const n = fixOnnxShapes(bytes); if ((n.hints || n.names) && onnxFixLog) onnxFixLog('upscaler model: set aside ' + n.hints + ' shape hints, renamed ' + n.names + ' output dims'); }
+        catch (e) { if (onnxFixLog) onnxFixLog('upscaler model left as is: ' + e.message); }
+        ctrl.enqueue(bytes); ctrl.close();
+      } catch (e) { ctrl.error(e); }
+    },
+  }, { highWaterMark: 0 });
+  return new Response(body, { status: res.status, statusText: res.statusText, headers: new Headers(res.headers) });
+}
+function installOnnxFix(env) {
+  const realFetch = env.fetch || fetch.bind(globalThis);
+  env.fetch = async (url, init) => {
+    const res = await realFetch(url, init);
+    if (!needsOnnxFix(url) || res.status !== 200 || (init && init.cache === 'no-store')) return res;
+    return fixedResponse(res, true);
+  };
+  // files downloaded before this fix sit in the browser cache unfixed, so they're fixed on the way out too
+  if (typeof caches === 'undefined' || env.useCustomCache) return;
+  let opened = null;
+  const open = () => opened || (opened = caches.open(env.cacheKey || 'transformers-cache').catch(() => null));
+  env.customCache = {
+    async match(key) { const c = await open(); const r = c && await c.match(key); return r && needsOnnxFix(key) && r.status === 200 ? fixedResponse(r, false) : r; },
+    async put(key, res) { const c = await open(); if (c) await c.put(key, res); },
+    async delete(key) { const c = await open(); return c ? c.delete(key) : false; },
+  };
+  env.useCustomCache = true;
+}
+async function ensureT(m) { if (!T) { T = await import(m.tjsUrl); T.env.allowLocalModels = false; installOnnxFix(T.env); } }
 
 function bankersRound(x) { const r = Math.round(x); return Math.abs(x) % 1 === 0.5 ? (r % 2 === 0 ? r : r - 1) : r; }
 // same output size as the DPT image processor: keep aspect ratio, scale as little as possible, multiple of 14
@@ -543,6 +639,8 @@ async function loadUpscaler(m, post, startRung) {
   const proc = await T.AutoProcessor.from_pretrained(m.modelId);
   const cfg = (proc.image_processor || proc).config || {};
   const luts = makeLuts(cfg), pad = cfg.pad_size || 8;
+  onnxFixProgress = progress;
+  onnxFixLog = (text) => post({ type: 'info', key: 'Upscaler model fix', text });
   const rungs = backendTries(m);
   let err;
   for (let r = startRung; r < rungs.length; r++) {
@@ -675,6 +773,7 @@ const engine = {
       setStatus(`Downloading ${what}: ${Math.round((m.loaded / m.total) * 100)}% (first time only)`);
       return;
     }
+    if (m.type === 'info') { diag[m.key] = m.text; renderDiag(); return; }
     if (m.type === 'note') { console.warn('[depth3d]', m.text); diag['Last backend note'] = m.text; renderDiag(); return; }
     if (m.type === 'backend') {
       backends[m.model] = `${m.device} / ${m.dtype}${m.fellBack ? ' (fallback)' : ''}`;
@@ -2230,6 +2329,7 @@ function recenter() {
   placeAtAnchor();
 }
 function placeAtAnchor() {
+  grab.settling = false;
   rig.position.copy(anchor.pos).addScaledVector(anchor.dir, settings.distance);
   rig.position.y = anchor.pos.y - 0.05;
   rig.lookAt(anchor.pos.x, rig.position.y, anchor.pos.z);
@@ -2274,48 +2374,52 @@ const controllers = [0, 1].map((i) => {
   return c;
 });
 
-const grab = { ctrl: null, mode: null, ctrlPos0: new THREE.Vector3(), rigPos0: new THREE.Vector3(), ctrlQ0: new THREE.Quaternion(), rigQ0: new THREE.Quaternion() };
+const grab = { ctrl: null, mode: null, ctrlPos0: new THREE.Vector3(), rigPos0: new THREE.Vector3(), ctrlQ0: new THREE.Quaternion(), rigQ0: new THREE.Quaternion(), ctrlQPrev: new THREE.Quaternion(), target: new THREE.Quaternion(), settling: false };
 const MOVE_GAIN = 2; // the image moves twice as far as your hand, so you don't have to reach
-const ROT_GAIN = 3.5; // radians of turn per metre of hand movement (about 50° for a 25 cm sweep)
-const UP = new THREE.Vector3(0, 1, 0);
+const ROT_GAIN = 1; // 1 = the image turns exactly with your hand. Above 1 big turns get easier, but the image drifts
+                    // (a 45 degree wrist loop at 1.5 leaves it 25 degrees off), so for big turns let go and grab again
+const ROT_SMOOTH = 0.04; // seconds; takes the shake out of your hand without feeling laggy
 function beginGrab(c, mode) {
   grab.ctrl = c; grab.mode = mode;
   c.getWorldPosition(grab.ctrlPos0); c.getWorldQuaternion(grab.ctrlQ0);
+  grab.ctrlQPrev.copy(grab.ctrlQ0);
   grab.rigPos0.copy(rig.position); grab.rigQ0.copy(rig.quaternion);
-  // fixed axes for this grab, seen from where you stand: toward the image, and to your right
-  const head = renderer.xr.getCamera().getWorldPosition(new THREE.Vector3());
-  grab.view = rig.position.clone().sub(head);
-  if (grab.view.lengthSq() < 1e-6) grab.view.set(0, 0, -1);
-  grab.view.normalize();
-  grab.right = new THREE.Vector3().crossVectors(grab.view, UP);
-  if (grab.right.lengthSq() < 1e-6) grab.right.set(1, 0, 0); // looking straight up or down
-  grab.right.normalize();
-  grab.up = new THREE.Vector3().crossVectors(grab.right, grab.view).normalize();
+  if (!grab.settling) grab.target.copy(rig.quaternion); // keep turning from where an unfinished turn was headed
+  grab.settling = false;
 }
-function endGrab(c, mode) { if (grab.ctrl === c && (!mode || grab.mode === mode)) { grab.ctrl = null; grab.mode = null; } }
+function endGrab(c, mode) {
+  if (grab.ctrl === c && (!mode || grab.mode === mode)) { grab.settling = grab.mode === 'rotate'; grab.ctrl = null; grab.mode = null; }
+}
 const _v = new THREE.Vector3(), _q = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
-function updateGrab() {
+// rotation q scaled by k (same axis, k times the angle); for the small per-frame turns used here
+function scaleRotation(q, k) {
+  if (q.w < 0) q.set(-q.x, -q.y, -q.z, -q.w); // the short way round
+  const s = Math.hypot(q.x, q.y, q.z);
+  if (s < 1e-9) return q.identity();
+  return q.setFromAxisAngle(_v.set(q.x / s, q.y / s, q.z / s), 2 * Math.atan2(s, q.w) * k);
+}
+function updateGrab(dt) {
   const c = grab.ctrl;
-  if (!c) return;
+  if (!c) {
+    // let a turn finish easing in after the grip is let go
+    if (grab.settling) {
+      rig.quaternion.slerp(grab.target, 1 - Math.exp(-dt / ROT_SMOOTH));
+      if (rig.quaternion.angleTo(grab.target) < 1e-4) { rig.quaternion.copy(grab.target); grab.settling = false; }
+    }
+    return;
+  }
   if (grab.mode === 'move') {
     c.getWorldPosition(_v).sub(grab.ctrlPos0).multiplyScalar(MOVE_GAIN);
     rig.position.copy(grab.rigPos0).add(_v);
   } else {
-    // trackball: sideways hand movement turns the image around your up axis, vertical movement
-    // tilts it around your right axis, and twisting the wrist rolls it around the line of sight.
-    // Everything is built from quaternions about fixed axes, so there is no gimbal lock, and big
-    // turns don't need big wrist angles.
-    c.getWorldPosition(_v).sub(grab.ctrlPos0);
-    const yaw = _v.dot(grab.right) * ROT_GAIN;
-    const pitch = -_v.dot(grab.up) * ROT_GAIN;
-    // wrist roll: the twist part of the controller's rotation around the line of sight
-    c.getWorldQuaternion(_q).multiply(_q2.copy(grab.ctrlQ0).invert());
-    const proj = _q.x * grab.view.x + _q.y * grab.view.y + _q.z * grab.view.z;
-    const roll = 2 * Math.atan2(proj, _q.w);
-    _q.setFromAxisAngle(grab.view, roll)
-      .multiply(_q2.setFromAxisAngle(grab.right, pitch))
-      .multiply(new THREE.Quaternion().setFromAxisAngle(grab.up, yaw));
-    rig.quaternion.copy(_q).multiply(grab.rigQ0);
+    // hold it like you're holding the picture: whatever turn the controller makes, the image makes
+    // too, around its own centre. Applied frame by frame as quaternions, so there's no gimbal lock
+    // and no jump when the hand passes 180 degrees.
+    c.getWorldQuaternion(_q2);
+    _q.copy(_q2).multiply(grab.ctrlQPrev.invert()); // this frame's turn, in world space
+    grab.ctrlQPrev.copy(_q2);
+    grab.target.premultiply(scaleRotation(_q, ROT_GAIN)).normalize();
+    rig.quaternion.slerp(grab.target, 1 - Math.exp(-dt / ROT_SMOOTH));
   }
 }
 function updatePointers() {
@@ -2401,7 +2505,7 @@ renderer.setAnimationLoop((time) => {
   const xr = renderer.xr.isPresenting;
   if (xr) {
     if (recenterFrames > 0 && --recenterFrames === 0) recenter();
-    handleXRInput(dt); updatePointers(); updateGrab();
+    handleXRInput(dt); updatePointers(); updateGrab(dt);
   }
   // ease depth in
   if (Math.abs(depthMix.target - depthMix.value) > 0.001) {
