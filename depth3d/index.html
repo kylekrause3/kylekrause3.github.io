@@ -1,0 +1,718 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="depth3d-viewer" content="1">
+<title>Depth3D Viewer</title>
+<style>
+  :root { color-scheme: dark; --bg:#0f1014; --panel:#181a20; --line:#2a2d36; --text:#e8e8ec; --dim:#9a9caa; --accent:#6ea8ff; --ok:#5fd38d; --bad:#ff6b6b; --warn:#ffc35c; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:15px/1.4 system-ui, sans-serif; }
+  body { display:grid; grid-template-rows:auto 1fr; height:100vh; }
+  header { display:flex; flex-wrap:wrap; gap:8px; align-items:center; padding:8px 10px; background:var(--panel); border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0 8px 0 0; }
+  button, select, input[type=url] { font:inherit; color:var(--text); background:#23262e; border:1px solid var(--line); border-radius:8px; padding:7px 12px; }
+  button:hover { border-color:var(--accent); }
+  button:disabled { opacity:.45; }
+  input[type=url] { width:260px; }
+  #status { flex:1 1 100%; color:var(--dim); font-size:13px; min-height:18px; }
+  main { display:grid; grid-template-columns:1fr 240px; min-height:0; }
+  #stage { position:relative; min-height:0; overflow:hidden; touch-action:none; }
+  #stage canvas { display:block; width:100%; height:100%; }
+  #stage .hint { position:absolute; left:10px; top:8px; color:var(--dim); font-size:12px; pointer-events:none; }
+  aside { border-left:1px solid var(--line); background:var(--panel); overflow-y:auto; padding:8px; }
+  .item { display:flex; gap:8px; align-items:center; padding:5px; border:1px solid transparent; border-radius:8px; cursor:pointer; }
+  .item:hover { border-color:var(--line); }
+  .item.current { border-color:var(--accent); background:#1f2533; }
+  .item canvas { width:64px; height:64px; object-fit:cover; border-radius:6px; background:#0b0c10; flex:none; }
+  .item .meta { font-size:12px; color:var(--dim); overflow:hidden; }
+  .item .meta b { color:var(--text); font-weight:600; }
+  .s-ready { color:var(--ok) !important; } .s-error { color:var(--bad) !important; } .s-processing { color:var(--warn) !important; }
+  details { margin-top:10px; font-size:12px; color:var(--dim); }
+  details table { width:100%; border-collapse:collapse; }
+  details td { padding:2px 0; vertical-align:top; } details td:first-child { color:var(--text); padding-right:6px; white-space:nowrap; }
+  .controls { font-size:12px; color:var(--dim); margin-top:10px; }
+  .controls label { display:block; margin:6px 0 2px; color:var(--text); }
+  .controls input[type=range] { width:100%; }
+  video#sbsVideo { display:none; }
+  @media (max-width: 700px) { main { grid-template-columns:1fr; grid-template-rows:1fr 200px; } aside { border-left:none; border-top:1px solid var(--line); } }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<header>
+  <h1>Depth3D</h1>
+  <button id="btnPrev" title="Previous image">◀</button>
+  <button id="btnNext" title="Next image">▶</button>
+  <button id="btnSbsVideo" title="Fullscreen side-by-side video, then pick SBS in Wolvic's video projection menu">SBS fullscreen</button>
+  <button id="btnSbsPng" title="Download a side-by-side PNG of the current image">Save SBS PNG</button>
+  <button id="btnFile">Open file</button>
+  <input id="fileInput" type="file" accept="image/*" multiple hidden>
+  <input id="urlInput" type="url" placeholder="Paste image URL and press Enter">
+  <button id="btnClear">Clear</button>
+  <div id="status">Starting…</div>
+</header>
+<main>
+  <div id="stage"><div class="hint">Drag to inspect depth. Enter VR for stereo.</div></div>
+  <aside>
+    <div id="list"></div>
+    <div class="controls">
+      <label>Depth strength <span id="vStrength"></span></label>
+      <input id="rStrength" type="range" min="0" max="1.2" step="0.01">
+      <label>Pop-out (focus) <span id="vFocus"></span></label>
+      <input id="rFocus" type="range" min="0" max="1" step="0.01">
+      <label>Image size (m) <span id="vSize"></span></label>
+      <input id="rSize" type="range" min="0.6" max="4" step="0.1">
+      <label>Distance (m) <span id="vDistance"></span></label>
+      <input id="rDistance" type="range" min="0.6" max="5" step="0.1">
+      <label>Model input size <span id="vInfer"></span></label>
+      <select id="sInfer">
+        <option value="266">266 (fastest)</option>
+        <option value="392">392 (balanced)</option>
+        <option value="518">518 (best detail)</option>
+      </select>
+    </div>
+    <details open>
+      <summary>Diagnostics</summary>
+      <table id="diag"></table>
+    </details>
+    <details>
+      <summary>VR controls</summary>
+      <p>Right stick left/right: previous/next image<br>
+      Right stick up/down: depth strength<br>
+      Left stick up/down: distance<br>
+      Left stick left/right: pop-out<br>
+      A: depth on/off (compare with flat)<br>
+      B: recenter in front of you<br>
+      X: cycle image size<br>
+      Y: show depth map</p>
+    </details>
+  </aside>
+</main>
+<video id="sbsVideo" muted playsinline></video>
+
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+const TJS_URL = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/dist/transformers.min.js';
+const MODEL_ID = 'onnx-community/depth-anything-v2-small';
+const MAX_ITEMS = 30;          // images kept in memory
+const MAX_PENDING_AUTO = 8;    // auto-mode backlog before old ones are dropped
+const DEPTH_INPUT_MAX = 768;   // longest side of the image handed to the model (also the depth map resolution)
+const DISPLAY_MAX = 2048;      // longest side kept for display
+const SIZES = [1.2, 1.6, 2.4, 3.2];
+
+const $ = (s) => document.querySelector(s);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+// ---------- settings ----------
+const DEFAULTS = { strength: 0.30, focus: 0.15, size: 1.6, distance: 1.8, inferSize: 392 };
+const settings = (() => {
+  try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem('d3d-settings') || '{}') }; }
+  catch { return { ...DEFAULTS }; }
+})();
+let saveTimer = 0;
+function saveSettings() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => { try { localStorage.setItem('d3d-settings', JSON.stringify(settings)); } catch {} }, 500);
+}
+
+// ---------- status + diagnostics ----------
+const diag = {
+  'WebGPU': 'checking…', 'shader-f16': '-', 'GPU': '-', 'WebXR immersive-vr': 'checking…',
+  'Inference backend': 'not loaded', 'Last inference': '-', 'Userscript bridge': 'not detected',
+  'Cross-origin isolated': String(self.crossOriginIsolated), 'User agent': navigator.userAgent,
+};
+let gpuOk = false, gpuF16 = false;
+function setStatus(msg) { $('#status').textContent = msg; }
+function renderDiag() {
+  $('#diag').innerHTML = Object.entries(diag)
+    .map(([k, v]) => `<tr><td>${k}</td><td>${String(v).replace(/</g, '&lt;')}</td></tr>`).join('');
+}
+const diagReady = (async () => {
+  if (navigator.gpu) {
+    try {
+      const a = await navigator.gpu.requestAdapter();
+      if (a) {
+        gpuOk = true; gpuF16 = a.features.has('shader-f16');
+        diag['WebGPU'] = 'yes'; diag['shader-f16'] = gpuF16 ? 'yes' : 'no';
+        const info = a.info || {};
+        diag['GPU'] = [info.vendor, info.architecture, info.description].filter(Boolean).join(' / ') || 'unknown';
+      } else diag['WebGPU'] = 'no adapter';
+    } catch (e) { diag['WebGPU'] = 'error: ' + e.message; }
+  } else diag['WebGPU'] = 'no (navigator.gpu missing)';
+  if (navigator.xr) {
+    try { diag['WebXR immersive-vr'] = (await navigator.xr.isSessionSupported('immersive-vr')) ? 'yes' : 'no'; }
+    catch (e) { diag['WebXR immersive-vr'] = 'error: ' + e.message; }
+  } else diag['WebXR immersive-vr'] = 'no (navigator.xr missing)';
+  renderDiag();
+})();
+renderDiag();
+
+// ---------- model ----------
+let T = null;
+let modelPromise = null;
+function applyInferSize(est) {
+  const ip = est?.processor?.image_processor;
+  if (ip) ip.size = { width: settings.inferSize, height: settings.inferSize };
+}
+function getEstimator() {
+  if (modelPromise) return modelPromise;
+  modelPromise = (async () => {
+    await diagReady;
+    setStatus('Loading Transformers.js…');
+    T = await import(TJS_URL);
+    T.env.allowLocalModels = false;
+    const progress = (p) => {
+      if (p.status === 'progress' && p.total) setStatus(`Downloading ${p.file}: ${Math.round((p.loaded / p.total) * 100)}% (first run only)`);
+    };
+    const attempts = [];
+    if (gpuOk) attempts.push({ device: 'webgpu', dtype: gpuF16 ? 'fp16' : 'fp32' });
+    attempts.push({ device: 'wasm', dtype: 'q8' });
+    let lastErr;
+    for (const a of attempts) {
+      try {
+        setStatus(`Loading depth model (${a.device}, ${a.dtype})…`);
+        const est = await T.pipeline('depth-estimation', MODEL_ID, { ...a, progress_callback: progress });
+        applyInferSize(est);
+        diag['Inference backend'] = `${a.device} / ${a.dtype}`; renderDiag();
+        setStatus('Model ready.');
+        return est;
+      } catch (e) { lastErr = e; console.warn('[depth3d] backend failed', a, e); }
+    }
+    throw lastErr;
+  })();
+  modelPromise.catch(() => { modelPromise = null; });
+  return modelPromise;
+}
+
+// ---------- items + queue ----------
+const items = [];
+let current = -1;
+const pending = { manual: [], auto: [] };
+let busy = false;
+let nextId = 1;
+const workCanvas = document.createElement('canvas');
+
+function addItem({ blob, url = null, kind = 'manual', label = '' }) {
+  if (url) {
+    const existing = items.find((i) => i.url === url);
+    if (existing) {
+      if (kind === 'manual') promote(existing);
+      return existing;
+    }
+  }
+  const item = { id: nextId++, url, kind, label: label || url || 'file', blob, status: 'queued', bitmap: null, depth: null, tex: null, ms: 0, el: null };
+  items.push(item);
+  makeThumb(item);
+  if (kind === 'auto') {
+    pending.auto.push(item);
+    while (pending.auto.length > MAX_PENDING_AUTO) removeItem(pending.auto[0]);
+  } else {
+    item.selectWhenReady = true;
+    pending.manual.push(item);
+  }
+  evict();
+  updateCounts();
+  pump();
+  return item;
+}
+
+function promote(item) {
+  if (item.status === 'ready') { select(items.indexOf(item)); return; }
+  item.selectWhenReady = true;
+  const ai = pending.auto.indexOf(item);
+  if (ai >= 0) { pending.auto.splice(ai, 1); pending.manual.push(item); }
+  pump();
+}
+
+async function pump() {
+  if (busy) return;
+  busy = true;
+  try {
+    for (;;) {
+      const item = pending.manual.shift() || pending.auto.pop(); // auto: newest first, so it follows your scrolling
+      if (!item) break;
+      if (!items.includes(item)) continue;
+      await processItem(item);
+      updateCounts();
+    }
+  } finally { busy = false; updateCounts(); }
+}
+
+async function decodeBitmap(blob) {
+  let bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+  const s = DISPLAY_MAX / Math.max(bmp.width, bmp.height);
+  if (s < 1) {
+    const small = await createImageBitmap(bmp, { resizeWidth: Math.round(bmp.width * s), resizeHeight: Math.round(bmp.height * s), resizeQuality: 'high' });
+    bmp.close(); bmp = small;
+  }
+  return bmp;
+}
+
+function bitmapToRaw(bmp) {
+  const s = Math.min(1, DEPTH_INPUT_MAX / Math.max(bmp.width, bmp.height));
+  workCanvas.width = Math.max(1, Math.round(bmp.width * s));
+  workCanvas.height = Math.max(1, Math.round(bmp.height * s));
+  workCanvas.getContext('2d', { willReadFrequently: true }).drawImage(bmp, 0, 0, workCanvas.width, workCanvas.height);
+  return T.RawImage.fromCanvas(workCanvas);
+}
+
+async function processItem(item) {
+  item.status = 'processing'; updateThumb(item);
+  try {
+    if (!item.bitmap) { item.bitmap = await decodeBitmap(item.blob); item.blob = null; drawThumb(item); }
+    const est = await getEstimator();
+    setStatus(`Estimating depth (${pending.manual.length + pending.auto.length} waiting)…`);
+    const t0 = performance.now();
+    const out = await est(bitmapToRaw(item.bitmap));
+    item.ms = Math.round(performance.now() - t0);
+    diag['Last inference'] = `${item.ms} ms (${workCanvas.width}×${workCanvas.height} in, model ${settings.inferSize})`; renderDiag();
+    const d = out.depth;
+    item.depth = { data: new Uint8Array(d.data.buffer, d.data.byteOffset, d.data.length), width: d.width, height: d.height };
+    out.predicted_depth?.dispose?.();
+    item.status = 'ready';
+    updateThumb(item);
+    setStatus(`Depth ready in ${item.ms} ms.`);
+    if (item.selectWhenReady || current < 0) { item.selectWhenReady = false; select(items.indexOf(item)); }
+  } catch (e) {
+    item.status = 'error'; item.error = e?.message || String(e);
+    updateThumb(item);
+    setStatus('Error: ' + item.error);
+    console.error('[depth3d]', e);
+  }
+}
+
+function removeItem(item) {
+  const idx = items.indexOf(item);
+  if (idx < 0) return;
+  for (const k of ['manual', 'auto']) { const p = pending[k].indexOf(item); if (p >= 0) pending[k].splice(p, 1); }
+  disposeTex(item);
+  item.bitmap?.close?.();
+  item.el?.remove();
+  items.splice(idx, 1);
+  if (current === idx) { current = -1; showNothing(); }
+  else if (current > idx) current--;
+}
+
+function evict() {
+  while (items.length > MAX_ITEMS) {
+    const victim = items.find((i, idx) => idx !== current && i.status !== 'processing');
+    if (!victim) break;
+    removeItem(victim);
+  }
+}
+
+function step(dir) {
+  const ready = items.map((it, i) => (it.status === 'ready' ? i : -1)).filter((i) => i >= 0);
+  if (!ready.length) return;
+  let pos = ready.indexOf(current);
+  pos = pos < 0 ? (dir > 0 ? 0 : ready.length - 1) : clamp(pos + dir, 0, ready.length - 1);
+  select(ready[pos]);
+}
+
+function updateCounts() {
+  const ready = items.filter((i) => i.status === 'ready').length;
+  const waiting = pending.manual.length + pending.auto.length + (busy ? 1 : 0);
+  $('#btnPrev').disabled = $('#btnNext').disabled = ready < 2;
+  $('#btnSbsVideo').disabled = $('#btnSbsPng').disabled = !(items[current]?.status === 'ready');
+  hudState.counts = `${ready} ready${waiting ? ` · ${waiting} working` : ''}`;
+  updateHud();
+}
+
+// ---------- thumbnails ----------
+function makeThumb(item) {
+  const el = document.createElement('div');
+  el.className = 'item';
+  el.innerHTML = `<canvas width="128" height="128"></canvas><div class="meta"><b></b><div class="st"></div></div>`;
+  el.querySelector('b').textContent = item.kind === 'auto' ? 'Auto' : item.kind === 'manual' ? 'Sent' : 'Local';
+  el.title = item.label;
+  el.addEventListener('click', () => {
+    if (item.status === 'ready') select(items.indexOf(item));
+    else if (item.status === 'queued') promote(item);
+  });
+  item.el = el;
+  $('#list').prepend(el);
+  updateThumb(item);
+}
+function drawThumb(item) {
+  const c = item.el?.querySelector('canvas'); if (!c || !item.bitmap) return;
+  const ctx = c.getContext('2d'); const b = item.bitmap;
+  const s = Math.max(128 / b.width, 128 / b.height);
+  ctx.drawImage(b, (128 - b.width * s) / 2, (128 - b.height * s) / 2, b.width * s, b.height * s);
+}
+function updateThumb(item) {
+  const st = item.el?.querySelector('.st'); if (!st) return;
+  st.className = 'st s-' + item.status;
+  st.textContent = item.status === 'ready' ? `ready · ${item.ms} ms` : item.status === 'error' ? 'error: ' + item.error : item.status;
+}
+
+// ---------- three.js scene ----------
+const stage = $('#stage');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio));
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+stage.appendChild(renderer.domElement);
+stage.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0d0e12);
+const camera = new THREE.PerspectiveCamera(60, 1, 0.05, 100);
+camera.position.set(0, 1.6, 0);
+
+const rig = new THREE.Group();
+scene.add(rig);
+
+const SEG = 220;
+const photoMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uImage: { value: null }, uDepth: { value: null },
+    uStrength: { value: settings.strength }, uFocus: { value: settings.focus },
+    uDepthOn: { value: 1 }, uShowDepth: { value: 0 },
+  },
+  vertexShader: /* glsl */`
+    uniform sampler2D uDepth;
+    uniform float uStrength, uFocus, uDepthOn;
+    varying vec2 vUv;
+    void main() {
+      vUv = vec2(uv.x, 1.0 - uv.y);           // textures are uploaded top row first
+      float d = texture2D(uDepth, vUv).r;      // 1 = near, 0 = far (relative inverse depth)
+      vec3 p = position;
+      p.z += (d - uFocus) * uStrength * uDepthOn;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D uImage, uDepth;
+    uniform float uShowDepth;
+    varying vec2 vUv;
+    void main() {
+      vec4 c = texture2D(uImage, vUv);
+      float d = texture2D(uDepth, vUv).r;
+      gl_FragColor = mix(c, vec4(vec3(d), 1.0), uShowDepth);
+      #include <colorspace_fragment>
+    }`,
+});
+const photo = new THREE.Mesh(new THREE.PlaneGeometry(1, 1, SEG, SEG), photoMat);
+photo.visible = false;
+rig.add(photo);
+
+// small text label under the image (visible in VR too)
+const hudCanvas = document.createElement('canvas');
+hudCanvas.width = 1024; hudCanvas.height = 80;
+const hudTex = new THREE.CanvasTexture(hudCanvas);
+hudTex.colorSpace = THREE.SRGBColorSpace;
+const hud = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.07), new THREE.MeshBasicMaterial({ map: hudTex, transparent: true }));
+rig.add(hud);
+const hudState = { counts: '0 ready', note: 'Send an image from X or Reddit, or open a file.' };
+function updateHud() {
+  const ctx = hudCanvas.getContext('2d');
+  ctx.clearRect(0, 0, 1024, 80);
+  ctx.fillStyle = 'rgba(20,22,28,0.85)';
+  ctx.beginPath(); ctx.roundRect(0, 0, 1024, 80, 24); ctx.fill();
+  ctx.fillStyle = '#e8e8ec'; ctx.font = '600 34px system-ui, sans-serif'; ctx.textBaseline = 'middle';
+  const readyIdx = items.filter((i) => i.status === 'ready');
+  const pos = readyIdx.indexOf(items[current]);
+  const left = pos >= 0 ? `${pos + 1}/${readyIdx.length}` : hudState.note;
+  ctx.fillText(`${left}   ·   depth ${settings.strength.toFixed(2)}   ·   ${hudState.counts}`, 28, 42, 968);
+  hudTex.needsUpdate = true;
+}
+
+function layoutPhoto() {
+  const aspect = photo.userData.aspect || 1;
+  const w = aspect >= 1 ? settings.size : settings.size * aspect;
+  const h = aspect >= 1 ? settings.size / aspect : settings.size;
+  photo.scale.set(w, h, 1);
+  hud.position.set(0, -h / 2 - 0.07, 0);
+}
+
+function disposeTex(item) {
+  if (!item.tex) return;
+  item.tex.img.dispose(); item.tex.depth.dispose(); item.tex = null;
+}
+function ensureTex(item) {
+  if (item.tex) return item.tex;
+  const img = new THREE.Texture(item.bitmap);
+  img.flipY = false; img.colorSpace = THREE.SRGBColorSpace;
+  img.minFilter = THREE.LinearMipmapLinearFilter; img.anisotropy = 4; img.needsUpdate = true;
+  const d = item.depth;
+  const depth = new THREE.DataTexture(d.data, d.width, d.height, THREE.RedFormat, THREE.UnsignedByteType);
+  depth.unpackAlignment = 1; depth.minFilter = depth.magFilter = THREE.LinearFilter;
+  depth.generateMipmaps = false; depth.flipY = false; depth.needsUpdate = true;
+  item.tex = { img, depth };
+  return item.tex;
+}
+
+function select(idx) {
+  const item = items[idx];
+  if (!item || item.status !== 'ready') return;
+  const prev = items[current];
+  if (prev && prev !== item) disposeTex(prev);
+  current = idx;
+  const t = ensureTex(item);
+  photoMat.uniforms.uImage.value = t.img;
+  photoMat.uniforms.uDepth.value = t.depth;
+  photo.userData.aspect = item.bitmap.width / item.bitmap.height;
+  photo.visible = true;
+  layoutPhoto();
+  for (const it of items) it.el?.classList.toggle('current', it === item);
+  updateCounts();
+}
+function showNothing() { photo.visible = false; updateCounts(); }
+
+// ---------- 2D preview: drag to tilt so you can check the depth ----------
+let drag = null;
+stage.addEventListener('pointerdown', (e) => { if (e.target === renderer.domElement) { drag = { x: e.clientX, y: e.clientY, ry: rig.rotation.y, rx: rig.rotation.x }; stage.setPointerCapture(e.pointerId); } });
+stage.addEventListener('pointermove', (e) => {
+  if (!drag || renderer.xr.isPresenting) return;
+  rig.rotation.y = clamp(drag.ry + (e.clientX - drag.x) * 0.004, -0.8, 0.8);
+  rig.rotation.x = clamp(drag.rx + (e.clientY - drag.y) * 0.004, -0.6, 0.6);
+});
+stage.addEventListener('pointerup', () => { drag = null; });
+
+function placeForDesktop() {
+  rig.position.set(0, 1.6, -settings.distance);
+  rig.rotation.set(0, 0, 0);
+}
+placeForDesktop();
+
+function resize() {
+  const w = stage.clientWidth, h = stage.clientHeight;
+  if (!w || !h || renderer.xr.isPresenting) return;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(stage);
+
+// ---------- VR placement + controls ----------
+const anchor = { pos: new THREE.Vector3(), dir: new THREE.Vector3(0, 0, -1) };
+let recenterFrames = 0;
+renderer.xr.addEventListener('sessionstart', () => { rig.rotation.set(0, 0, 0); recenterFrames = 3; });
+renderer.xr.addEventListener('sessionend', () => { placeForDesktop(); saveSettings(); resize(); });
+
+function recenter() {
+  const xrCam = renderer.xr.getCamera();
+  xrCam.getWorldPosition(anchor.pos);
+  xrCam.getWorldDirection(anchor.dir);
+  anchor.dir.y = 0;
+  if (anchor.dir.lengthSq() < 1e-4) anchor.dir.set(0, 0, -1);
+  anchor.dir.normalize();
+  placeAtAnchor();
+}
+function placeAtAnchor() {
+  rig.position.copy(anchor.pos).addScaledVector(anchor.dir, settings.distance);
+  rig.position.y = anchor.pos.y - 0.05;
+  rig.lookAt(anchor.pos.x, rig.position.y, anchor.pos.z);
+}
+
+const btnPrev = {};
+let stickLatched = false;
+function handleXRInput(dt) {
+  const session = renderer.xr.getSession();
+  if (!session) return;
+  let dirty = false;
+  for (const src of session.inputSources) {
+    const gp = src.gamepad;
+    if (!gp) continue;
+    const h = src.handedness;
+    const sx = gp.axes[2] ?? gp.axes[0] ?? 0;
+    const sy = gp.axes[3] ?? gp.axes[1] ?? 0;
+    const edge = (i) => {
+      const k = h + i, p = !!gp.buttons[i]?.pressed, was = btnPrev[k];
+      btnPrev[k] = p; return p && !was;
+    };
+    if (h === 'right') {
+      if (!stickLatched && Math.abs(sx) > 0.7) { stickLatched = true; step(sx > 0 ? 1 : -1); }
+      if (Math.abs(sx) < 0.3) stickLatched = false;
+      if (Math.abs(sy) > 0.2 && Math.abs(sx) < 0.5) { settings.strength = clamp(settings.strength - sy * dt * 0.4, 0, 1.2); dirty = true; }
+      if (edge(4)) photoMat.uniforms.uDepthOn.value = photoMat.uniforms.uDepthOn.value ? 0 : 1;
+      if (edge(5)) recenter();
+    } else if (h === 'left') {
+      if (Math.abs(sy) > 0.2) { settings.distance = clamp(settings.distance + sy * dt * 1.2, 0.6, 5); placeAtAnchor(); dirty = true; }
+      if (Math.abs(sx) > 0.2) { settings.focus = clamp(settings.focus + sx * dt * 0.3, 0, 1); dirty = true; }
+      if (edge(4)) { const i = SIZES.indexOf(settings.size); settings.size = SIZES[(i + 1) % SIZES.length]; layoutPhoto(); dirty = true; }
+      if (edge(5)) photoMat.uniforms.uShowDepth.value = photoMat.uniforms.uShowDepth.value ? 0 : 1;
+    }
+  }
+  if (dirty) { syncUniforms(); syncSliders(); saveSettings(); }
+}
+
+function syncUniforms() {
+  photoMat.uniforms.uStrength.value = settings.strength;
+  photoMat.uniforms.uFocus.value = settings.focus;
+  updateHud();
+}
+
+// ---------- render loop ----------
+const timer = new THREE.Timer();
+renderer.setAnimationLoop((time) => {
+  timer.update(time);
+  const dt = Math.min(0.1, timer.getDelta());
+  if (renderer.xr.isPresenting) {
+    if (recenterFrames > 0 && --recenterFrames === 0) recenter();
+    handleXRInput(dt);
+  }
+  renderer.render(scene, camera);
+});
+
+// ---------- SBS output (Wolvic video projection, or PNG) ----------
+function makeSbsRenderer(eyeH = 1080) {
+  const aspect = photo.userData.aspect || 1;
+  const eyeW = Math.min(1920, Math.round(eyeH * Math.max(aspect, 0.5)));
+  const canvas = document.createElement('canvas');
+  canvas.width = eyeW * 2; canvas.height = eyeH;
+  const r = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
+  const cam = new THREE.PerspectiveCamera(50, eyeW / eyeH, 0.05, 100);
+  const stereo = new THREE.StereoCamera();
+  stereo.eyeSep = 0.064;
+  function frameIt() {
+    const w = photo.scale.x * 1.04, h = photo.scale.y * 1.04, dist = settings.distance;
+    const vfovH = 2 * Math.atan(h / 2 / dist);
+    const vfovW = 2 * Math.atan(w / 2 / dist / cam.aspect);
+    cam.fov = THREE.MathUtils.radToDeg(Math.max(vfovH, vfovW));
+    cam.focus = dist; // zero parallax at the image plane
+    cam.position.set(0, 1.6, 0); cam.lookAt(0, 1.6, -dist);
+    cam.updateProjectionMatrix(); cam.updateMatrixWorld();
+  }
+  function draw() {
+    const savedRot = rig.rotation.clone(), savedPos = rig.position.clone(), hudVis = hud.visible;
+    rig.rotation.set(0, 0, 0); rig.position.set(0, 1.6, -settings.distance); hud.visible = false;
+    rig.updateMatrixWorld(true);
+    frameIt(); stereo.update(cam);
+    r.setScissorTest(true);
+    r.setViewport(0, 0, eyeW, eyeH); r.setScissor(0, 0, eyeW, eyeH); r.render(scene, stereo.cameraL);
+    r.setViewport(eyeW, 0, eyeW, eyeH); r.setScissor(eyeW, 0, eyeW, eyeH); r.render(scene, stereo.cameraR);
+    rig.rotation.copy(savedRot); rig.position.copy(savedPos); hud.visible = hudVis;
+  }
+  return { canvas, draw, dispose: () => { r.dispose(); r.forceContextLoss(); } };
+}
+
+$('#btnSbsPng').addEventListener('click', () => {
+  if (items[current]?.status !== 'ready') return;
+  const s = makeSbsRenderer(1440);
+  s.draw();
+  s.canvas.toBlob((blob) => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `depth3d-sbs-${Date.now()}.png`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    s.dispose();
+  }, 'image/png');
+});
+
+let sbsSession = null;
+$('#btnSbsVideo').addEventListener('click', async () => {
+  if (items[current]?.status !== 'ready' || sbsSession) return;
+  const s = makeSbsRenderer(1080);
+  const video = $('#sbsVideo');
+  let raf = 0;
+  const loop = () => { s.draw(); raf = requestAnimationFrame(loop); };
+  loop();
+  const stream = s.canvas.captureStream(30);
+  video.srcObject = stream;
+  video.style.display = 'block';
+  sbsSession = { stop() {
+    cancelAnimationFrame(raf); stream.getTracks().forEach((t) => t.stop());
+    video.srcObject = null; video.style.display = 'none'; s.dispose(); sbsSession = null;
+  } };
+  try {
+    await video.play();
+    await video.requestFullscreen();
+    setStatus('SBS stream playing. In Wolvic, open the video projection menu and choose side-by-side 3D.');
+  } catch (e) {
+    setStatus('Could not start SBS fullscreen: ' + e.message);
+    sbsSession?.stop();
+  }
+});
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && sbsSession) sbsSession.stop(); });
+
+// ---------- inputs: buttons, sliders, file, URL ----------
+$('#btnPrev').addEventListener('click', () => step(-1));
+$('#btnNext').addEventListener('click', () => step(1));
+$('#btnClear').addEventListener('click', () => { [...items].forEach(removeItem); updateCounts(); });
+$('#btnFile').addEventListener('click', () => $('#fileInput').click());
+$('#fileInput').addEventListener('change', (e) => {
+  for (const f of e.target.files) addItem({ blob: f, kind: 'manual', label: f.name });
+  e.target.value = '';
+});
+async function addFromUrl(url) {
+  try {
+    setStatus('Fetching ' + url);
+    const res = await fetch(url, { mode: 'cors' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    addItem({ blob: await res.blob(), url, kind: 'manual' });
+  } catch (e) {
+    setStatus(`Could not fetch that URL directly (${e.message}). The site probably blocks cross-origin reads; use the userscript, or save the image and use Open file.`);
+  }
+}
+$('#urlInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && e.target.value.trim()) { addFromUrl(e.target.value.trim()); e.target.value = ''; }
+});
+stage.addEventListener('dragover', (e) => e.preventDefault());
+stage.addEventListener('drop', (e) => {
+  e.preventDefault();
+  for (const f of e.dataTransfer.files) if (f.type.startsWith('image/')) addItem({ blob: f, kind: 'manual', label: f.name });
+});
+
+const sliders = [
+  ['#rStrength', '#vStrength', 'strength', (v) => v.toFixed(2)],
+  ['#rFocus', '#vFocus', 'focus', (v) => v.toFixed(2)],
+  ['#rSize', '#vSize', 'size', (v) => v.toFixed(1)],
+  ['#rDistance', '#vDistance', 'distance', (v) => v.toFixed(1)],
+];
+function syncSliders() {
+  for (const [r, v, key, fmt] of sliders) { $(r).value = settings[key]; $(v).textContent = fmt(settings[key]); }
+  $('#sInfer').value = String(settings.inferSize);
+}
+for (const [r, , key] of sliders) {
+  $(r).addEventListener('input', (e) => {
+    settings[key] = parseFloat(e.target.value);
+    syncUniforms(); layoutPhoto(); syncSliders(); saveSettings();
+    if (!renderer.xr.isPresenting) placeForDesktop();
+    else if (key === 'distance') placeAtAnchor();
+  });
+}
+$('#sInfer').addEventListener('change', async (e) => {
+  settings.inferSize = parseInt(e.target.value, 10); saveSettings();
+  if (modelPromise) applyInferSize(await modelPromise);
+});
+syncSliders();
+
+// ---------- bridge from the userscript ----------
+// The userscript runs on this page too. It fetches images with GM_xmlhttpRequest (no CORS limits)
+// and hands the bytes over with window.postMessage. Only same-window messages are accepted.
+window.addEventListener('message', (e) => {
+  if (e.source !== window || !e.data || e.data.__d3d !== 'toViewer') return;
+  const m = e.data;
+  if (m.type === 'hello') {
+    diag['Userscript bridge'] = `connected (v${m.version || '?'})`; renderDiag();
+    window.postMessage({ __d3d: 'fromViewer', type: 'viewer-ready' }, location.origin); // handshake, whichever side loaded first
+  }
+  else if (m.type === 'image' && m.buffer) {
+    const blob = new Blob([m.buffer], { type: m.mime || 'image/jpeg' });
+    addItem({ blob, url: m.url, kind: m.kind === 'auto' ? 'auto' : 'manual', label: m.url });
+  } else if (m.type === 'error') {
+    setStatus(`Userscript could not fetch ${m.url}: ${m.message}`);
+  }
+});
+window.postMessage({ __d3d: 'fromViewer', type: 'viewer-ready' }, location.origin);
+
+// ?src=<image url> opens an image directly
+const src = new URLSearchParams(location.search).get('src');
+if (src) addFromUrl(src);
+
+updateCounts();
+diagReady.then(() => setStatus(gpuOk
+  ? 'Ready. The model loads when the first image arrives.'
+  : 'WebGPU not available here, so inference will use the much slower WASM path.'));
+</script>
+</body>
+</html>
