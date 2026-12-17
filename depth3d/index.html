@@ -296,30 +296,49 @@ async function runModel(model, pxs, w, h, luts, outName) {
   if (t.type !== 'float32') t = t.to('float32');
   return t;
 }
+// Backends to try, best first. Some ONNX exports name their output size the same as their input size
+// (e.g. Swin2SR, whose output is 2-4x bigger), and ONNX Runtime's WebGPU backend can then try to reuse an
+// input-sized buffer for the output ("shape mismatch attempting to re-use buffer"). So every model is
+// test-run right after loading, and any failure (then or later) moves down this list and retries.
 function backendTries(m) {
-  return m.device === 'webgpu' ? [{ device: 'webgpu', dtype: m.dtype }, { device: 'wasm', dtype: 'q8' }] : [{ device: 'wasm', dtype: 'q8' }];
+  if (m.device !== 'webgpu') return [{ device: 'wasm', dtype: 'q8' }];
+  const list = [{ device: 'webgpu', dtype: m.dtype }];
+  if (m.dtype !== 'fp32') list.push({ device: 'webgpu', dtype: 'fp32' }); // a different export of the same model
+  list.push({ device: 'wasm', dtype: 'q8' });
+  return list;
 }
+async function disposeQuietly(model) { try { await model?.dispose?.(); } catch (e) {} }
 
 // ---------- depth model ----------
+async function loadDepthModel(m, post, startRung) {
+  await ensureT(m);
+  const progress = (p) => { if (p.status === 'progress' && p.total) post({ type: 'progress', model: m.model, file: p.file, loaded: p.loaded, total: p.total }); };
+  const proc = await T.AutoProcessor.from_pretrained(m.modelId);
+  const luts = makeLuts((proc.image_processor || proc).config || {});
+  const rungs = backendTries(m);
+  let err;
+  for (let r = startRung; r < rungs.length; r++) {
+    let model = null;
+    try {
+      model = await T.AutoModelForDepthEstimation.from_pretrained(m.modelId, { device: rungs[r].device, dtype: rungs[r].dtype, progress_callback: progress });
+      // a real run right away: compiles GPU kernels now, and proves this backend actually works
+      await runModel(model, [new Uint8ClampedArray(112 * 112 * 4)], 112, 112, luts, 'predicted_depth');
+      post({ type: 'backend', model: m.model, device: rungs[r].device, dtype: rungs[r].dtype, fellBack: r > 0 });
+      return { model, luts, rung: r, last: r === rungs.length - 1 };
+    } catch (e) { err = e; await disposeQuietly(model); }
+  }
+  throw err;
+}
 async function getModel(m, post) {
-  if (!loaded[m.model]) loaded[m.model] = (async () => {
-    await ensureT(m);
-    const progress = (p) => { if (p.status === 'progress' && p.total) post({ type: 'progress', model: m.model, file: p.file, loaded: p.loaded, total: p.total }); };
-    const proc = await T.AutoProcessor.from_pretrained(m.modelId);
-    const luts = makeLuts((proc.image_processor || proc).config || {});
-    let err;
-    for (const t of backendTries(m)) {
-      try {
-        const model = await T.AutoModelForDepthEstimation.from_pretrained(m.modelId, { device: t.device, dtype: t.dtype, progress_callback: progress });
-        post({ type: 'backend', model: m.model, device: t.device, dtype: t.dtype });
-        const bundle = { model, luts };
-        try { await runModel(model, [new Uint8ClampedArray(112 * 112 * 4)], 112, 112, luts, 'predicted_depth'); } catch (e) {} // warm-up compiles GPU kernels now
-        return bundle;
-      } catch (e) { err = e; }
-    }
-    throw err;
-  })();
+  if (!loaded[m.model]) loaded[m.model] = loadDepthModel(m, post, 0);
   try { return await loaded[m.model]; } catch (e) { delete loaded[m.model]; throw e; }
+}
+// a run failed on this backend: switch to the next one (shared by everyone waiting on this model)
+async function nextDepthBackend(m, post, bundle) {
+  if (bundle.last) return null;
+  const cur = await loaded[m.model];
+  if (cur === bundle) { disposeQuietly(bundle.model); loaded[m.model] = loadDepthModel(m, post, bundle.rung + 1); noBatch = false; }
+  return getModel(m, post);
 }
 
 // ---------- edge-aware refinement on the GPU ----------
@@ -478,7 +497,17 @@ async function refine(low, lw, lh, bitmap, w, h, doRefine, range, info) {
   return { data: toBytes(jbu(low, lw, lh, pixelsOf(bitmap, w, h, 'guide'), w, h), a, s), width: w, height: h, lo: mn, hi: mx };
 }
 async function depthBatch(m, post) {
-  const bundle = await getModel(m, post);
+  for (let bundle = await getModel(m, post); ;) {
+    try { return await depthBatchOn(bundle, m); }
+    catch (e) {
+      const next = await nextDepthBackend(m, post, bundle);
+      if (!next) { m.bitmaps.forEach((b) => b.close()); throw e; }
+      post({ type: 'note', text: 'Depth model switched backend after an error: ' + String((e && e.message) || e).slice(0, 160) });
+      bundle = next;
+    }
+  }
+}
+async function depthBatchOn(bundle, m) {
   const bms = m.bitmaps, gw = bms[0].width, gh = bms[0].height;
   const [mw, mh] = dptSize(gw, gh, m.size);
   const pxs = bms.map((b) => pixelsOf(b, mw, mh, 'model'));
@@ -491,7 +520,7 @@ async function depthBatch(m, post) {
       const dims = pd.dims; lh = dims[dims.length - 2]; lw = dims[dims.length - 1];
       for (let b = 0; b < pxs.length; b++) lows.push(pd.data.subarray(b * lw * lh, (b + 1) * lw * lh));
       batched = true;
-    } catch (e) { noBatch = true; } // this model only takes one image at a time
+    } catch (e) { noBatch = true; } // this model only takes one image at a time (or batching broke it; single runs decide)
   }
   if (!batched) {
     for (const px of pxs) {
@@ -508,22 +537,30 @@ async function depthBatch(m, post) {
 }
 
 // ---------- upscaler (Swin2SR), batched tiles ----------
+async function loadUpscaler(m, post, startRung) {
+  await ensureT(m);
+  const progress = (p) => { if (p.status === 'progress' && p.total) post({ type: 'progress', model: m.model, file: p.file, loaded: p.loaded, total: p.total }); };
+  const proc = await T.AutoProcessor.from_pretrained(m.modelId);
+  const cfg = (proc.image_processor || proc).config || {};
+  const luts = makeLuts(cfg), pad = cfg.pad_size || 8;
+  const rungs = backendTries(m);
+  let err;
+  for (let r = startRung; r < rungs.length; r++) {
+    let model = null;
+    try {
+      model = await T.AutoModelForImageToImage.from_pretrained(m.modelId, { device: rungs[r].device, dtype: rungs[r].dtype, progress_callback: progress });
+      // test tile: the output has to come back at scale× the input, or this backend can't be trusted
+      const n = 8 * pad;
+      const t = await runModel(model, [new Uint8ClampedArray(n * n * 4)], n, n, luts, 'reconstruction');
+      if (t.dims[t.dims.length - 1] !== n * m.scale || t.dims[t.dims.length - 2] !== n * m.scale) throw new Error('unexpected upscaler output size ' + t.dims.join('x'));
+      post({ type: 'backend', model: m.model, device: rungs[r].device, dtype: rungs[r].dtype, fellBack: r > 0 });
+      return { model, luts, pad, rung: r, last: r === rungs.length - 1 };
+    } catch (e) { err = e; await disposeQuietly(model); }
+  }
+  throw err;
+}
 async function getUpscaler(m, post) {
-  if (!ups[m.model]) ups[m.model] = (async () => {
-    await ensureT(m);
-    const progress = (p) => { if (p.status === 'progress' && p.total) post({ type: 'progress', model: m.model, file: p.file, loaded: p.loaded, total: p.total }); };
-    const proc = await T.AutoProcessor.from_pretrained(m.modelId);
-    const cfg = (proc.image_processor || proc).config || {};
-    let err;
-    for (const t of backendTries(m)) {
-      try {
-        const model = await T.AutoModelForImageToImage.from_pretrained(m.modelId, { device: t.device, dtype: t.dtype, progress_callback: progress });
-        post({ type: 'backend', model: m.model, device: t.device, dtype: t.dtype });
-        return { model, luts: makeLuts(cfg), pad: cfg.pad_size || 8 };
-      } catch (e) { err = e; }
-    }
-    throw err;
-  })();
+  if (!ups[m.model]) ups[m.model] = loadUpscaler(m, post, 0);
   try { return await ups[m.model]; } catch (e) { delete ups[m.model]; throw e; }
 }
 // pad to a multiple of the model's window size by repeating edge pixels (cropped away afterwards)
@@ -539,11 +576,23 @@ function padPixels(px, w, h, pw, ph) {
   return out;
 }
 async function upscaleBatch(m, post) {
-  const U = await getUpscaler(m, post);
-  const bms = m.bitmaps, w = bms[0].width, h = bms[0].height, S = m.scale;
+  const bms = m.bitmaps, w = bms[0].width, h = bms[0].height;
+  let U = await getUpscaler(m, post);
   const pw = Math.ceil(w / U.pad) * U.pad, ph = Math.ceil(h / U.pad) * U.pad;
   const pxs = bms.map((b) => padPixels(pixelsOf(b, w, h, 'up'), w, h, pw, ph));
   bms.forEach((b) => b.close());
+  for (;;) {
+    try { return await upscaleOn(U, pxs, w, h, pw, ph, m.scale); }
+    catch (e) {
+      if (U.last) throw e;
+      const cur = await ups[m.model];
+      if (cur === U) { disposeQuietly(U.model); ups[m.model] = loadUpscaler(m, post, U.rung + 1); noBatchUp = false; }
+      post({ type: 'note', text: 'Upscaler switched backend after an error: ' + String((e && e.message) || e).slice(0, 160) });
+      U = await getUpscaler(m, post);
+    }
+  }
+}
+async function upscaleOn(U, pxs, w, h, pw, ph, S) {
   const t0 = performance.now();
   const outs = [];
   let batched = false;
@@ -562,7 +611,7 @@ async function upscaleBatch(m, post) {
     }
     return { data: rgba.buffer, width: ow, height: oh };
   });
-  return { results, ms: (performance.now() - t0) / bms.length, batch: batched ? bms.length : 1 };
+  return { results, ms: (performance.now() - t0) / pxs.length, batch: batched ? pxs.length : 1 };
 }
 
 export function createHandler(post) {
@@ -626,8 +675,9 @@ const engine = {
       setStatus(`Downloading ${what}: ${Math.round((m.loaded / m.total) * 100)}% (first time only)`);
       return;
     }
+    if (m.type === 'note') { console.warn('[depth3d]', m.text); diag['Last backend note'] = m.text; renderDiag(); return; }
     if (m.type === 'backend') {
-      backends[m.model] = `${m.device} / ${m.dtype}`;
+      backends[m.model] = `${m.device} / ${m.dtype}${m.fellBack ? ' (fallback)' : ''}`;
       diag['Inference backend'] = Object.entries(backends).map(([k, v]) => `${k}: ${v}`).join(', '); renderDiag();
       return;
     }
