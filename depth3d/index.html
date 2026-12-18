@@ -96,7 +96,7 @@
         <option value="high">High</option>
         <option value="ultra">Ultra (larger model, stills; ~73 MB extra download)</option>
       </select>
-      <label>Depth strength <span id="vStrength"></span></label>
+      <label>Depth strength <span id="vStrength"></span><span style="float:right;color:var(--dim)">max <input id="nStrengthMax" type="number" min="0.5" max="10" step="0.1" style="width:4.5em;font:inherit;color:var(--text);background:#23262e;border:1px solid var(--line);border-radius:6px;padding:1px 4px"></span></label>
       <input id="rStrength" type="range" min="0" max="1.2" step="0.01">
       <label>Pop-out (focus) <span id="vFocus"></span></label>
       <input id="rFocus" type="range" min="0" max="1" step="0.01">
@@ -131,7 +131,7 @@
       Right trigger (not on a button): play/pause<br>
       Hold left trigger: move the image · Hold left grip: turn it like you're holding it<br>
       Sliders under the buttons: point, hold the trigger and drag (image size, depth strength)<br>
-      Right stick ←/→: previous/next · ↑/↓: depth strength<br>
+      Right stick ←/→: previous/next · ↑/↓: depth strength (each item remembers its own; set the slider's maximum next to it)<br>
       Left stick ↑/↓: push away/pull closer · ←/→: pop-out<br>
       A: depth on/off · B: recenter · X: image size · Y: depth map</p>
       <p><b>Keyboard:</b> ←/→ previous/next, space play/pause, S shuffle, D depth on/off, U upscale, R redo depth, Delete remove.</p>
@@ -210,13 +210,29 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // ======================================================================
 // Settings
 // ======================================================================
-const DEFAULTS = { strength: 0.30, focus: 0.15, size: 1.6, distance: 1.8, quality: 'balanced', edges: true, keep: true, shuffle: false, customProxy: '', upscaler: 'x2', upscaleDepth: true, autoUpscale: false, pcUse: true, pcModel: 'auto', pcVideo: 'auto' };
+const DEFAULTS = { strength: 0.30, focus: 0.15, size: 1.6, distance: 1.8, quality: 'balanced', edges: true, keep: true, shuffle: false, customProxy: '', upscaler: 'x2', upscaleDepth: true, autoUpscale: false, pcUse: true, pcModel: 'auto', pcVideo: 'auto', strengthMax: 1.2 };
 const settings = (() => {
   try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem('d3d-settings') || '{}') }; }
   catch { return { ...DEFAULTS }; }
 })();
 if (!PRESETS[settings.quality]) settings.quality = 'balanced';
 const preset = () => PRESETS[settings.quality];
+const strengthMax = () => clamp(Number(settings.strengthMax) || 1.2, 0.5, 10);
+// each item remembers its own depth strength (by its library key); new items start at the last one used
+const itemStrength = {
+  map: (() => { try { return JSON.parse(localStorage.getItem('d3d-strength') || '{}'); } catch { return {}; } })(),
+  timer: 0,
+  get(item) { const v = item?.key && this.map[item.key]; return typeof v === 'number' ? v : null; },
+  set(item, v) {
+    if (!item?.key) return;
+    delete this.map[item.key]; this.map[item.key] = v; // newest last
+    const keys = Object.keys(this.map);
+    for (const k of keys.slice(0, Math.max(0, keys.length - 1000))) delete this.map[k];
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => { try { localStorage.setItem('d3d-strength', JSON.stringify(this.map)); } catch (e) {} }, 400);
+  },
+};
+function rememberStrength() { const cur = items[current]; if (cur) itemStrength.set(cur, settings.strength); }
 let saveTimer = 0;
 function saveSettings() {
   clearTimeout(saveTimer);
@@ -869,6 +885,7 @@ const engine = {
 // everything quietly runs on the headset as before.
 // ======================================================================
 const PC_PORT = 8977;
+const PC_SEND_SIDE = 768; // frames sent to the PC's video model are at least this big (longest side), for detail
 const utf8 = (s) => new TextEncoder().encode(s);
 const b64 = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
@@ -970,7 +987,7 @@ const pc = {
   },
   shortLabel(id = this.modelId(), kind = 'depth') {
     const m = (this.info?.models?.[kind] || []).find((x) => x.id === id);
-    return (m ? m.label : id).replace('Video Depth Anything', 'VDA').replace('Depth Anything 3 Mono Large', 'DA3 Mono')
+    return (m ? m.label : id).replace('Depth Pro 2', 'DP2').replace('Video Depth Anything', 'VDA').replace('Depth Anything 3 Mono Large', 'DA3 Mono')
       .replace('Depth Anything V2', 'DA2').replace('Apple ', '');
   },
   async init() {
@@ -1041,7 +1058,7 @@ const pc = {
   async refresh(quiet) {
     if (!this.key) return false;
     try {
-      const [h] = await this.call('hello', {}, [], 8000);
+      const [h] = await this.call('hello', {}, [], 15000);
       this.info = h; this.downUntil = 0; this.lastError = ''; this.warned = false;
       this.render(); updateCounts();
       if (!quiet) setStatus(`PC helper connected: ${h.name}, ${h.device}.`);
@@ -1089,9 +1106,9 @@ const pc = {
   },
   // a whole GIF or video on the PC's video model: send every frame, then get depth back for all of
   // them, worked out together so it stays steady. Bitmaps passed to add() are consumed.
-  async sequence(model) {
+  async sequence(model, w = 0, h0 = 0) {
     await this.prepare(model, 'video');
-    const [h] = await this.call('seq_begin', { model }, [], 20000);
+    const [h] = await this.call('seq_begin', { model, w, h: h0 }, [], 20000); // depth comes back at w×h
     const seq = h.seq, self = this;
     return {
       async add(bitmaps) {
@@ -1108,7 +1125,7 @@ const pc = {
           onProgress?.(maps.length, r.n);
         }
         this.end();
-        diag['Depth runs on'] = `PC: ${r.model}, ${r.w}×${r.h}, whole clip at once, ${r.ms} ms per frame on the PC (model size ${r.size})`; renderDiag();
+        diag['Depth runs on'] = `PC: ${r.model}, ${r.w}×${r.h}, whole clip at once, ${r.ms} ms per frame on the PC (${r.size})`; renderDiag();
         return { maps, w: r.w, h: r.h, model: r.model };
       },
       end() { self.call('seq_end', { seq }, [], 5000).catch(() => {}); },
@@ -1658,11 +1675,14 @@ async function processAnim(item) {
 // GIF depth on the PC's video model: every frame goes over, depth comes back worked out together
 async function processAnimOnPc(item, vid, p) {
   const n = item.frames.length, t0 = performance.now(), here = () => items[current] === item;
-  const seq = await pc.sequence(vid);
+  const fw = item.frames[0].bmp.width, fh = item.frames[0].bmp.height;
+  const ks = Math.min(1, p.video / Math.max(fw, fh)); // depth size kept on the headset
+  const seq = await pc.sequence(vid, Math.max(2, Math.round(fw * ks)), Math.max(2, Math.round(fh * ks)));
+  const send = Math.max(p.video, PC_SEND_SIDE);
   try {
     for (let i = 0; i < n; i += 16) {
       if (!items.includes(item)) { seq.end(); return; }
-      const bms = await Promise.all(item.frames.slice(i, i + 16).map((f) => scaledBitmap(f.bmp, f.bmp.width, f.bmp.height, p.video)));
+      const bms = await Promise.all(item.frames.slice(i, i + 16).map((f) => scaledBitmap(f.bmp, f.bmp.width, f.bmp.height, send)));
       await seq.add(bms);
       item.progress = `to PC ${Math.min(n, i + 16)}/${n}`; updateThumb(item);
       if (here()) setStatus(`Sending GIF frames to the PC: ${Math.min(n, i + 16)}/${n}`);
@@ -1843,7 +1863,14 @@ async function processVideo(item) {
     item.prep = { w, h, fps, next: 0, times: [], frames: [], los: [], his: [], queue: [], rate: 1, gen: 0, t0: performance.now(), busyMs: 0, done: 0, seq: null };
     // with a PC video model the frames go to the PC and depth for the whole video comes back at the end
     const vid = pc.usable() ? pc.videoId() : null;
-    if (vid) { try { item.prep.seq = await pc.sequence(vid); item.prep.seqLabel = pc.shortLabel(vid, 'video'); } catch (e) { pc.fail(e); } }
+    if (vid) {
+      try {
+        item.prep.seq = await pc.sequence(vid, w, h); item.prep.seqLabel = pc.shortLabel(vid, 'video');
+        // send bigger frames than the depth kept on the headset, so the PC sees more detail
+        const ss = Math.min(1, Math.max(p.video, PC_SEND_SIDE) / Math.max(v.videoWidth, v.videoHeight));
+        item.prep.sw = Math.max(2, Math.round(v.videoWidth * ss)); item.prep.sh = Math.max(2, Math.round(v.videoHeight * ss));
+      } catch (e) { pc.fail(e); }
+    }
     if (fps < p.fps * 0.98) setStatus(`Long video: preparing depth at ${fps.toFixed(1)} frames per second so it fits in memory.`);
     v.muted = true; v.loop = false; v.pause(); v.currentTime = 0;
     await new Promise((r) => { v.onseeked = () => { v.onseeked = null; r(); }; setTimeout(r, 1500); });
@@ -1857,7 +1884,7 @@ async function processVideo(item) {
     const t = meta.mediaTime;
     if (t + 0.001 >= P.next) {
       P.next = t + 0.999 / P.fps;
-      P.queue.push(createImageBitmap(v, { resizeWidth: P.w, resizeHeight: P.h, resizeQuality: 'medium' }).then((bmp) => ({ t, bmp }), () => null));
+      P.queue.push(createImageBitmap(v, { resizeWidth: P.seq ? P.sw : P.w, resizeHeight: P.seq ? P.sh : P.h, resizeQuality: P.seq ? 'high' : 'medium' }).then((bmp) => ({ t, bmp }), () => null));
       if (P.queue.length >= VIDEO_BATCH * 2) v.pause();
     }
     v.requestVideoFrameCallback(onFrame);
@@ -2630,6 +2657,7 @@ function setFromSlider(sl, u) {
   const v = Number((Math.round((sl.min + f * (sl.max - sl.min)) / sl.step) * sl.step).toFixed(3));
   if (v === settings[sl.key]) return;
   settings[sl.key] = v;
+  if (sl.key === 'strength') rememberStrength();
   // while dragging size, the controls stay where they are; they settle under the image on release
   if (sl.key === 'size') layoutPhoto({ keepUi: true });
   syncUniforms(); syncSliders(); saveSettings();
@@ -2638,6 +2666,13 @@ const vrSliders = [
   addVrSlider('size', 'Image size', 'size', 0.6, 4, 0.05, (v) => `${v.toFixed(2)} m`),
   addVrSlider('strength', 'Depth strength', 'strength', 0, 1.2, 0.01, (v) => v.toFixed(2)),
 ];
+function applyStrengthMax() {
+  const m = strengthMax();
+  $('#rStrength').max = m; $('#nStrengthMax').value = m;
+  vrSliders.find((sl) => sl.key === 'strength').max = m;
+  if (settings.strength > m) settings.strength = m;
+  syncUniforms(); syncSliders();
+}
 function updateVrButtons() {
   const cur = items[current], n = showable().length;
   const media = cur?.type === 'video' || cur?.type === 'anim';
@@ -2743,6 +2778,11 @@ async function select(idx) {
   const prev = items[current];
   if (prev && prev !== item) { disposeTex(prev); if (prev.type === 'video' && !prev.prep) prev.video?.pause(); } // a preparing video keeps preparing
   current = items.indexOf(item);
+  { // this item's own depth strength, or the last one used for a new item (which it then keeps)
+    const own = itemStrength.get(item);
+    if (own !== null) { settings.strength = Math.min(own, strengthMax()); syncUniforms(); syncSliders(); saveSettings(); }
+    else itemStrength.set(item, settings.strength);
+  }
   depthMix.value = 0; // every switch eases depth in
   const t = item.tex || makeTex(item);
   photoMat.uniforms.uImage.value = t.img; backdropMat.uniforms.uImage.value = t.img;
@@ -2981,7 +3021,7 @@ function handleXRInput(dt) {
     if (h === 'right') {
       if (!stickLatched && Math.abs(sx) > 0.7) { stickLatched = true; step(sx > 0 ? 1 : -1); }
       if (Math.abs(sx) < 0.3) stickLatched = false;
-      if (Math.abs(sy) > 0.2 && Math.abs(sx) < 0.5) { settings.strength = clamp(settings.strength - sy * dt * 0.4, 0, 1.2); changed = true; }
+      if (Math.abs(sy) > 0.2 && Math.abs(sx) < 0.5) { settings.strength = clamp(settings.strength - sy * dt * 0.4 * strengthMax() / 1.2, 0, strengthMax()); rememberStrength(); changed = true; }
       if (edge(4)) toggleDepth();
       if (edge(5)) recenter();
     } else if (h === 'left') {
@@ -3298,6 +3338,7 @@ function syncSliders() {
 for (const [r, , key] of sliders) {
   $(r).addEventListener('input', (e) => {
     settings[key] = parseFloat(e.target.value);
+    if (key === 'strength') rememberStrength();
     syncUniforms(); layoutPhoto(); syncSliders(); saveSettings();
     if (!renderer.xr.isPresenting) placeForDesktop(); else if (key === 'distance') placeAtAnchor();
   });
@@ -3311,6 +3352,12 @@ $('#sQuality').addEventListener('change', (e) => {
   setStatus(`Quality: ${settings.quality}. New items use it; press Redo depth to reprocess the current one.`);
 });
 $('#cEdges').addEventListener('change', (e) => { settings.edges = e.target.checked; syncUniforms(); saveSettings(); });
+$('#nStrengthMax').addEventListener('change', (e) => {
+  settings.strengthMax = clamp(parseFloat(e.target.value) || 1.2, 0.5, 10);
+  applyStrengthMax(); saveSettings();
+  setStatus(`Depth strength now goes up to ${strengthMax()}.`);
+});
+applyStrengthMax();
 $('#sUpscaler').addEventListener('change', (e) => { settings.upscaler = e.target.value; saveSettings(); });
 $('#cUpDepth').addEventListener('change', (e) => { settings.upscaleDepth = e.target.checked; saveSettings(); });
 $('#cAutoUp').addEventListener('change', (e) => { settings.autoUpscale = e.target.checked; saveSettings(); });
