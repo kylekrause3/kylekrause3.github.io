@@ -137,7 +137,7 @@
       A: depth on/off · B: recenter · X: image size · Y: depth map · Left stick click: exit VR</p>
       <p><b>Keyboard:</b> ←/→ previous/next, space play/pause, S shuffle, D depth on/off, U upscale, R redo depth, Delete remove.</p>
       <p><b>Quality:</b> changing it only affects new items. Each item shows the quality it was made at; Redo depth reprocesses the current one.</p>
-      <p><b>Bookmarklet:</b> tap it while viewing an X or Reddit post to open it here. <button id="btnBookmarklet">Copy bookmarklet</button></p>
+      <p><b>Bookmarklet:</b> tap it while viewing an X or Reddit post to open it here. On Reddit it reads the post in that tab, so single GIFs and videos come through even though Reddit blocks other sites; keep the Reddit tab open until it loads. <button id="btnBookmarklet">Copy bookmarklet</button></p>
       <p><button id="btnSbsVideo" title="Fullscreen side-by-side stream; choose 3D side-by-side in the browser's video menu">SBS fullscreen</button>
       <button id="btnSbsPng" title="Download a side-by-side PNG of the current frame">Save SBS PNG</button>
       <button id="btnClear">Clear library</button></p>
@@ -3285,7 +3285,20 @@ async function addRedditMedia(list) {
         done = true; break;
       } catch (e) { last = e; }
     }
-    // 2. through your PC helper, which can download what Reddit won't hand to a web page
+    // 2. through the Reddit tab that opened us (bookmarklet), which can read Reddit's files
+    if (!done && redditTab.ok()) {
+      if (select) setStatus('Getting it through the Reddit tab…');
+      for (const o of m.opts) {
+        if (o.hls || (o.still && m.opts.some((x) => !x.still))) continue;
+        try {
+          const blob = await redditTab.fetch(o.url);
+          if (o.video || /^video\//.test(blob.type)) addVideo({ file: fileFrom(blob, o.url, 'video/mp4'), label: m.label, select });
+          else await addBlob(blob, { url: o.url, label: m.label, select });
+          done = true; break;
+        } catch (e) { last = e; }
+      }
+    }
+    // 3. through your PC helper, which can download what Reddit won't hand to a web page
     if (!done && pc.usable()) {
       if (select) setStatus('Reddit blocked the direct download; getting it through the PC helper…');
       for (const o of m.opts) {
@@ -3298,7 +3311,7 @@ async function addRedditMedia(list) {
         } catch (e) { last = e; if (e instanceof PcDown) { pc.fail(e, true); break; } }
       }
     }
-    // 3. a still frame if that's all that could be read
+    // 4. a still frame if that's all that could be read
     if (!done) {
       const still = m.opts.find((o) => o.still);
       if (still) { try { await addImageUrl(still.url, m.label + ' (still)', { select }); done = true; } catch (e) { last = e; } }
@@ -3306,23 +3319,22 @@ async function addRedditMedia(list) {
     if (!done) setStatus(`Could not load ${m.label}: Reddit doesn't let other sites read it` + (pc.key ? ` (${last?.message || 'blocked'})` : '. Pair the PC helper and it can download these for you') + '.');
   }
 }
-async function redditJson(id) {
-  const url = `https://www.reddit.com/comments/${id}.json?raw_json=1`;
-  try {
-    const r = await fetch(url);
-    if (r.ok) return await r.json();
-    throw new Error('Reddit returned HTTP ' + r.status);
-  } catch (e) {
-    if (!pc.usable()) throw e;
-    setStatus('Reddit blocked the direct lookup; asking the PC helper…');
-    return JSON.parse(await (await pc.fetchBlob(url, 20e6)).blob.text());
-  }
-}
+// Since May 2026 Reddit only shows post data to its own pages (and signed-in apps), so a pasted
+// link is looked up by the PC helper; without it, the bookmarklet reads the post on Reddit itself.
 async function addFromReddit(id) {
   setStatus('Looking up the Reddit post…');
-  const j = await redditJson(id);
-  let p = j?.[0]?.data?.children?.[0]?.data;
-  if (!p) throw new Error('post not found');
+  let p = null, why = '';
+  try {
+    const r = await fetch(`https://www.reddit.com/comments/${id}.json?raw_json=1`);
+    if (r.ok) p = (await r.json())?.[0]?.data?.children?.[0]?.data;
+    else why = 'HTTP ' + r.status;
+  } catch (e) { why = 'blocked'; }
+  if (!p && pc.usable()) {
+    setStatus('Asking the PC helper to look up the Reddit post…');
+    try { const [, parts] = await pc.call('reddit', { id }, [], 90000); p = JSON.parse(new TextDecoder().decode(parts[0])); }
+    catch (e) { if (e instanceof PcDown) pc.fail(e, true); why = e.message; }
+  }
+  if (!p) throw new Error(`Reddit doesn't let other sites look up posts anymore (${why}). Open the post on Reddit and tap the Depth3D bookmarklet (Controls and tips has it)` + (pc.key ? ', or check that the PC helper is running' : ', or pair the PC helper and paste the link again'));
   if (p.crosspost_parent_list?.length) p = p.crosspost_parent_list[0];
   const media = redditMedia(p);
   if (!media.length) throw new Error('this post has no image, GIF or video');
@@ -3433,9 +3445,35 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'Delete') { if (items[current]) removeItem(items[current]); }
   else return;
 });
+// The bookmarklet runs on the page you're looking at. On Reddit it reads the post there (with your
+// own Reddit session, which other sites can't use), opens the viewer, hands it the post, and then
+// fetches files for the viewer on request, from Reddit's own media hosts only. Elsewhere it just
+// opens the page's address in the viewer, as before.
+function bookmarkletSource(viewer) {
+  return `(async()=>{const V=${JSON.stringify(viewer)},O=new URL(V).origin;
+const go=()=>{location.href=V+'?src='+encodeURIComponent(location.href)};
+if(!/(^|\\.)reddit\\.com$/.test(location.hostname))return go();
+const sp=document.querySelector('shreddit-post');
+const id=(location.pathname.match(/\\/(?:comments|gallery)\\/([a-z0-9]+)/i)||[])[1]||(sp&&sp.id||'').replace('t3_','');
+if(!id)return go();
+let p=null;
+try{const j=await(await fetch('/comments/'+id+'/.json?raw_json=1',{credentials:'include'})).json();p=j[0].data.children[0].data;}catch(e){}
+if(!p){const og=n=>(document.querySelector('meta[property="og:'+n+'"]')||{}).content;
+const pl=document.querySelector('shreddit-player-2,shreddit-player');
+p={title:(sp&&sp.getAttribute('post-title'))||og('title')||document.title,url:(sp&&sp.getAttribute('content-href'))||og('image')||''};
+const hls=pl&&pl.getAttribute('src');if(hls)p.secure_media={reddit_video:{hls_url:hls}};}
+const w=window.open(V+'#from-reddit','_blank');
+if(!w){location.href=V+'#reddit='+encodeURIComponent(JSON.stringify(p));return;}
+addEventListener('message',async e=>{if(e.origin!==O||!e.data)return;const d=e.data;
+if(d.d3d==='ready')w.postMessage({d3d:'reddit-post',post:p,page:location.href},O);
+if(d.d3d==='fetch'){let host='';try{host=new URL(d.url).hostname}catch(x){}
+if(!/(^|\\.)(redd\\.it|reddit\\.com|redditmedia\\.com|imgur\\.com)$/.test(host))return w.postMessage({d3d:'fetched',id:d.id,error:'not a Reddit file'},O);
+try{const r=await fetch(d.url);if(!r.ok)throw new Error('HTTP '+r.status);const b=await r.blob();w.postMessage({d3d:'fetched',id:d.id,blob:b},O)}
+catch(x){w.postMessage({d3d:'fetched',id:d.id,error:String(x&&x.message||x)},O)}}});})()`;
+}
 $('#btnBookmarklet').addEventListener('click', async () => {
   const base = location.origin + location.pathname;
-  const code = `javascript:location.href='${base}?src='+encodeURIComponent(location.href)`;
+  const code = 'javascript:' + encodeURIComponent(bookmarkletSource(base));
   try { await navigator.clipboard.writeText(code); setStatus('Bookmarklet copied. Make a new bookmark and paste it as the address.'); }
   catch { prompt('Copy this and save it as a bookmark address:', code); }
 });
@@ -3515,6 +3553,52 @@ window.addEventListener('message', (e) => {
   } else if (m.type === 'error') setStatus(`Userscript could not fetch ${m.url}: ${m.message}`);
 });
 window.postMessage({ __d3d: 'fromViewer', type: 'viewer-ready' }, location.origin);
+
+// ---------- Reddit tab opened us (bookmarklet) ----------
+const REDDIT_ORIGIN_RE = /^https:\/\/([a-z0-9-]+\.)?reddit\.com$/;
+const redditTab = {
+  win: null, origin: '', seq: 0, waiting: new Map(),
+  ok() { return !!(this.win && !this.win.closed && this.origin); },
+  // ask the Reddit tab to fetch a file (it can read Reddit's files when this page can't)
+  fetch(url, ms = 120000) {
+    if (!this.ok()) return Promise.reject(new Error('the Reddit tab is closed'));
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => { this.waiting.delete(id); reject(new Error('the Reddit tab did not answer')); }, ms);
+      this.waiting.set(id, { resolve: (v) => { clearTimeout(t); resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } });
+      this.win.postMessage({ d3d: 'fetch', id, url }, this.origin);
+    });
+  },
+};
+window.addEventListener('message', (e) => {
+  if (!REDDIT_ORIGIN_RE.test(e.origin) || !e.data || typeof e.data !== 'object') return;
+  const d = e.data;
+  if (d.d3d === 'reddit-post' && d.post) {
+    redditTab.win = e.source; redditTab.origin = e.origin;
+    const media = redditMedia(d.post.crosspost_parent_list?.[0] || d.post);
+    if (!media.length) { setStatus("That Reddit post doesn't have an image, GIF or video."); return; }
+    setStatus('Got the Reddit post; loading it…');
+    addRedditMedia(media).catch((err) => setStatus('Could not open that Reddit post: ' + err.message));
+  } else if (d.d3d === 'fetched') {
+    const w = redditTab.waiting.get(d.id);
+    if (!w) return;
+    redditTab.waiting.delete(d.id);
+    if (d.blob instanceof Blob) w.resolve(d.blob); else w.reject(new Error(d.error || 'failed'));
+  }
+});
+if (location.hash === '#from-reddit' && window.opener) {
+  history.replaceState(null, '', location.pathname + location.search);
+  setStatus('Waiting for the Reddit tab…');
+  try { window.opener.postMessage({ d3d: 'ready' }, '*'); } catch (e) {} // nothing private: just "I'm here"
+} else if (location.hash.startsWith('#reddit=')) {
+  // the bookmarklet couldn't open a tab, so the post came in the address instead
+  try {
+    const post = JSON.parse(decodeURIComponent(location.hash.slice(8)));
+    history.replaceState(null, '', location.pathname + location.search);
+    const media = redditMedia(post);
+    if (media.length) setTimeout(() => addRedditMedia(media).catch((err) => setStatus('Could not open that Reddit post: ' + err.message)), 0);
+  } catch (e) { setStatus('Could not read the Reddit post from the address.'); }
+}
 
 // ======================================================================
 // Boot: restore the library, open ?src=, warm up the model while idle
