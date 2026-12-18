@@ -80,6 +80,7 @@
   <button id="btnShuffle" title="Shuffle the order of Prev/Next (S)">Shuffle: off</button>
   <button id="btnUpscale" title="Upscale this image on the headset (U)" disabled>Upscale</button>
   <button id="btnRedo" title="Reprocess the current item's depth at the current quality (R)" disabled>Redo depth</button>
+  <button id="btnSave" title="Save this image, GIF or video to this device" disabled>Save</button>
   <button id="btnVR" class="primary" disabled>Enter VR</button>
   <button id="btnAR" class="primary" disabled title="Show the image floating in your room">Passthrough</button>
   <div id="statusRow"><div id="status">Starting…</div><input id="seek" type="range" min="0" max="1000" value="0" hidden></div>
@@ -133,7 +134,7 @@
       Sliders under the buttons: point, hold the trigger and drag (image size, depth strength)<br>
       Right stick ←/→: previous/next · ↑/↓: depth strength (each item remembers its own; set the slider's maximum next to it)<br>
       Left stick ↑/↓: push away/pull closer · ←/→: pop-out<br>
-      A: depth on/off · B: recenter · X: image size · Y: depth map</p>
+      A: depth on/off · B: recenter · X: image size · Y: depth map · Left stick click: exit VR</p>
       <p><b>Keyboard:</b> ←/→ previous/next, space play/pause, S shuffle, D depth on/off, U upscale, R redo depth, Delete remove.</p>
       <p><b>Quality:</b> changing it only affects new items. Each item shows the quality it was made at; Redo depth reprocesses the current one.</p>
       <p><b>Bookmarklet:</b> tap it while viewing an X or Reddit post to open it here. <button id="btnBookmarklet">Copy bookmarklet</button></p>
@@ -1131,6 +1132,11 @@ const pc = {
       end() { self.call('seq_end', { seq }, [], 5000).catch(() => {}); },
     };
   },
+  // the PC downloads a public link for us (sites that don't let web pages read their files)
+  async fetchBlob(url, max = 250e6) {
+    const [h, parts] = await this.call('fetch', { url, max }, [], 5 * 60 * 1000);
+    return { blob: new Blob([parts[0]], { type: h.type || '' }), url: h.url || url };
+  },
   async upscale(blob, key) {
     await this.prepare(key, 'upscale');
     const send = async (bytes) => this.call('upscale', { model: key, max: UPSCALE_MAX }, [bytes], 15 * 60 * 1000);
@@ -2069,7 +2075,11 @@ const proxyFor = (u) => proxyList()[0]?.(u) || u;
 async function fetchAny(url, signal) {
   let last;
   try { const r = await fetch(url, { mode: 'cors', signal }); if (r.ok) return { r, via: 'direct' }; last = new Error('HTTP ' + r.status); } catch (e) { if (signal?.aborted) throw e; last = e; }
-  if (!proxyList().length) throw new Error("this site doesn't let web pages read it. Download the file and use Open file instead");
+  if (pc.usable()) {
+    try { const { blob } = await pc.fetchBlob(url); return { r: new Response(blob, { headers: { 'content-type': blob.type } }), via: 'pc' }; }
+    catch (e) { if (e instanceof PcDown) pc.fail(e, true); last = e; }
+  }
+  if (!proxyList().length) throw new Error("this site doesn't let web pages read it. Download the file and use Open file instead" + (pc.key ? '' : ', or pair the PC helper, which can download it for you'));
   for (const p of proxyList()) {
     const pu = p(url);
     try { const r = await fetch(pu, { signal }); if (r.ok) return { r, via: 'proxy' }; last = new Error('proxy HTTP ' + r.status); }
@@ -2362,6 +2372,7 @@ function updateCounts() {
   $('#btnPlay').hidden = !media;
   $('#btnUpscale').disabled = !canUpscale(cur);
   $('#btnRedo').disabled = !canRedo(cur);
+  $('#btnSave').disabled = !cur || (cur.type === 'video' && cur.hls && !cur.file) || cur.status === 'error';
   { const tag = expectedTag(cur); $('#btnRedo').textContent = cur?.quality && cur.quality !== tag ? `Redo depth (${tag})` : 'Redo depth'; }
   $('#btnUpscale').textContent = cur?.upPending ? 'Upscaling…' : cur?.upscaled ? `Upscaled ×${cur.upscaled}` : 'Upscale';
   $('#btnPlay').textContent = isPlaying() ? 'Pause' : 'Play';
@@ -3036,6 +3047,7 @@ function handleXRInput(dt) {
       if (Math.abs(sx) > 0.2) { settings.focus = clamp(settings.focus + sx * dt * 0.3, 0, 1); changed = true; }
       if (edge(4)) { const i = SIZES.indexOf(settings.size); settings.size = SIZES[(i + 1) % SIZES.length]; layoutPhoto(); changed = true; }
       if (edge(5)) photoMat.uniforms.uShowDepth.value = photoMat.uniforms.uShowDepth.value ? 0 : 1;
+      if (edge(3)) renderer.xr.getSession()?.end(); // left stick click: leave VR
     }
   }
   if (changed) { syncUniforms(); syncSliders(); saveSettings(); }
@@ -3148,7 +3160,7 @@ document.addEventListener('fullscreenchange', () => { if (!document.fullscreenEl
 // Getting media in: links, paste, files, keyboard
 // ======================================================================
 const TWEET_RE = /^https?:\/\/(?:www\.|mobile\.)?(?:x|twitter|fxtwitter|vxtwitter|fixupx|fixvx)\.com\/([^/?#]+)\/status(?:es)?\/(\d+)(?:\/(photo|video)\/(\d+))?/i;
-const REDDIT_RE = /^https?:\/\/(?:[a-z0-9-]+\.)?reddit\.com\/(?:r\/[^/]+\/)?comments\/([a-z0-9]+)/i;
+const REDDIT_RE = /^https?:\/\/(?:[a-z0-9-]+\.)?reddit\.com\/(?:(?:r|u|user)\/[^/]+\/)?(?:comments|gallery)\/([a-z0-9]+)/i;
 const REDDIT_SHORT_RE = /^https?:\/\/redd\.it\/([a-z0-9]+)/i;
 const isImageUrl = (u) => /\.(jpe?g|png|gif|webp|avif|bmp)(\?|#|$)/i.test(u) || /^https?:\/\/(pbs\.twimg\.com|i\.redd\.it|preview\.redd\.it|external-preview\.redd\.it|i\.imgur\.com)\//i.test(u);
 const isVideoUrl = (u) => /\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(u) || /^https?:\/\/(video\.twimg\.com|v\.redd\.it)\//i.test(u);
@@ -3163,6 +3175,10 @@ function extractUrl(text) {
 async function fetchImageBlob(url) {
   try { const r = await fetch(url, { mode: 'cors' }); if (r.ok) return await r.blob(); throw new Error('HTTP ' + r.status); }
   catch (e) {
+    if (pc.usable()) {
+      try { setStatus('Direct load blocked, downloading through the PC helper…'); return (await pc.fetchBlob(url)).blob; }
+      catch (e2) { if (e2 instanceof PcDown) pc.fail(e2, true); }
+    }
     if (!proxyList().length) throw new Error(`${e.message}. This site doesn't let web pages load its images; save the image and use Open file`);
     setStatus('Direct load blocked, trying your proxy…');
     const r = await fetch(proxyFor(url));
@@ -3204,29 +3220,113 @@ async function addFromTweet(m) {
     return { url: best, video: true, label: `${who} ${x.type === 'gif' ? 'GIF' : 'video'}` };
   }).filter((x) => x.url));
 }
+// Every version Reddit offers of each picture, GIF or video in a post, best first. A GIF post has
+// the real GIF file, Reddit's GIF and MP4 copies, and a still preview; whichever one this page is
+// allowed to read gets used (Reddit doesn't let other sites read all of them).
+function redditMedia(p) {
+  const label = p.title || 'Reddit post', out = [];
+  const rv = p.secure_media?.reddit_video || p.media?.reddit_video;
+  if (rv) {
+    const o = [];
+    if (rv.fallback_url) o.push({ url: rv.fallback_url, video: true });
+    if (rv.hls_url) o.push({ url: rv.hls_url, video: true, hls: true });
+    if (o.length) out.push({ label: label + (rv.is_gif ? '' : ' (no sound)'), opts: o }); // the fallback stream has no audio
+    return out;
+  }
+  if (p.is_gallery && p.media_metadata) {
+    for (const g of p.gallery_data?.items || []) {
+      const mm = p.media_metadata[g.media_id], src = mm?.s || {}, o = [];
+      if (!mm || (mm.status && mm.status !== 'valid')) continue;
+      if (src.gif) o.push({ url: src.gif });
+      if (src.mp4) o.push({ url: src.mp4, video: true });
+      if (src.u) o.push({ url: src.u });
+      if (o.length) out.push({ label, opts: o });
+    }
+    return out;
+  }
+  const u = p.url_overridden_by_dest || p.url || '', img = p.preview?.images?.[0], o = [];
+  if (/imgur\.com\/\w+\.gifv(\?|$)/i.test(u)) o.push({ url: u.replace(/\.gifv/i, '.mp4'), video: true });
+  if (/\.(gif|jpe?g|png|webp)(\?|$)/i.test(u) || /^https?:\/\/i\.redd\.it\//i.test(u)) o.push({ url: u });
+  if (img?.variants?.gif?.source?.url) o.push({ url: img.variants.gif.source.url });
+  if (img?.variants?.mp4?.source?.url) o.push({ url: img.variants.mp4.source.url, video: true });
+  if (p.preview?.reddit_video_preview?.fallback_url) o.push({ url: p.preview.reddit_video_preview.fallback_url, video: true });
+  if (img?.source?.url) o.push({ url: img.source.url, still: true }); // a still frame: last resort
+  if (o.length) out.push({ label, opts: o });
+  return out;
+}
+// can this page read that file? (Reddit's hosts allow it for some files and not others)
+async function readable(url) {
+  const ctrl = new AbortController();
+  try { const r = await fetch(url, { mode: 'cors', signal: ctrl.signal }); ctrl.abort(); return r.ok; }
+  catch (e) { return false; }
+}
+const fileFrom = (blob, url, fallback) => new File([blob], (new URL(url).pathname.split('/').pop() || fallback).replace(/[^\w.-]/g, '_'), { type: blob.type || fallback });
+async function addRedditMedia(list) {
+  let first = true;
+  for (const m of list) {
+    const select = first; first = false;
+    const known = m.opts.map((o) => findByUrl(o.url)).find(Boolean);
+    if (known) { if (select) promote(known); continue; }
+    let done = false, last = null, onlyStill = false;
+    // 1. straight from Reddit, if it lets this page read the file
+    for (const o of m.opts) {
+      if (o.still && m.opts.some((x) => !x.still) && pc.usable()) break; // try the PC for a moving version before settling for a still
+      onlyStill = !!o.still && m.opts.some((x) => !x.still);
+      try {
+        if (o.video) {
+          if (!(await readable(o.url))) continue;
+          addVideo({ url: o.url, hls: !!o.hls, label: m.label, select });
+        } else {
+          const r = await fetch(o.url, { mode: 'cors' });
+          if (!r.ok) continue;
+          await addBlob(await r.blob(), { url: o.url, label: m.label + (onlyStill ? ' (still)' : ''), select });
+          if (onlyStill) setStatus("Reddit only let this page read a still frame of that post. Pair the PC helper and it can get the moving version.");
+        }
+        done = true; break;
+      } catch (e) { last = e; }
+    }
+    // 2. through your PC helper, which can download what Reddit won't hand to a web page
+    if (!done && pc.usable()) {
+      if (select) setStatus('Reddit blocked the direct download; getting it through the PC helper…');
+      for (const o of m.opts) {
+        if (o.hls) continue;
+        try {
+          const { blob } = await pc.fetchBlob(o.url);
+          if (o.video || /^video\//.test(blob.type)) addVideo({ file: fileFrom(blob, o.url, 'video/mp4'), label: m.label, select });
+          else await addBlob(blob, { url: o.url, label: m.label, select });
+          done = true; break;
+        } catch (e) { last = e; if (e instanceof PcDown) { pc.fail(e, true); break; } }
+      }
+    }
+    // 3. a still frame if that's all that could be read
+    if (!done) {
+      const still = m.opts.find((o) => o.still);
+      if (still) { try { await addImageUrl(still.url, m.label + ' (still)', { select }); done = true; } catch (e) { last = e; } }
+    }
+    if (!done) setStatus(`Could not load ${m.label}: Reddit doesn't let other sites read it` + (pc.key ? ` (${last?.message || 'blocked'})` : '. Pair the PC helper and it can download these for you') + '.');
+  }
+}
+async function redditJson(id) {
+  const url = `https://www.reddit.com/comments/${id}.json?raw_json=1`;
+  try {
+    const r = await fetch(url);
+    if (r.ok) return await r.json();
+    throw new Error('Reddit returned HTTP ' + r.status);
+  } catch (e) {
+    if (!pc.usable()) throw e;
+    setStatus('Reddit blocked the direct lookup; asking the PC helper…');
+    return JSON.parse(await (await pc.fetchBlob(url, 20e6)).blob.text());
+  }
+}
 async function addFromReddit(id) {
   setStatus('Looking up the Reddit post…');
-  const r = await fetch(`https://www.reddit.com/comments/${id}.json?raw_json=1`);
-  if (!r.ok) throw new Error('Reddit returned HTTP ' + r.status);
-  const j = await r.json();
+  const j = await redditJson(id);
   let p = j?.[0]?.data?.children?.[0]?.data;
   if (!p) throw new Error('post not found');
   if (p.crosspost_parent_list?.length) p = p.crosspost_parent_list[0];
-  const label = p.title || 'Reddit post';
-  const vid = p.secure_media?.reddit_video || p.media?.reddit_video || p.preview?.reddit_video_preview;
-  if (vid?.fallback_url) return addMediaList([{ url: vid.fallback_url, video: true, label: label + ' (no sound)' }]); // Reddit's fallback stream has no audio
-  const gifMp4 = p.preview?.images?.[0]?.variants?.mp4?.source?.url;
-  if (gifMp4) return addMediaList([{ url: gifMp4, video: true, label }]);
-  if (p.is_gallery && p.media_metadata) {
-    return addMediaList((p.gallery_data?.items || []).map((g) => {
-      const mm = p.media_metadata[g.media_id];
-      return mm?.s?.mp4 ? { url: mm.s.mp4, video: true, label } : { url: mm?.s?.u || mm?.s?.gif, label };
-    }).filter((x) => x.url));
-  }
-  if (/\.(jpe?g|png|webp|gif)(\?|$)/i.test(p.url || '') || /i\.redd\.it/.test(p.url || '')) return addMediaList([{ url: p.url, label }]);
-  const pv = p.preview?.images?.[0]?.source?.url;
-  if (pv) return addMediaList([{ url: pv, label }]);
-  throw new Error('this post has no image or video');
+  const media = redditMedia(p);
+  if (!media.length) throw new Error('this post has no image, GIF or video');
+  await addRedditMedia(media);
 }
 async function addFromText(text) {
   let url = extractUrl(text);
@@ -3239,8 +3339,9 @@ async function addFromText(text) {
       setStatus('Resolving Reddit share link…');
       let full = null;
       try { const r = await fetch(url, { mode: 'cors' }); full = r.url.match(REDDIT_RE); } catch {}
+      if (!full && pc.usable()) { try { full = (await pc.fetchBlob(url, 5e6)).url.match(REDDIT_RE); } catch {} }
       if (full) return await addFromReddit(full[1]);
-      throw new Error("Reddit's short share links (…/s/…) can't be followed from a web page. Open the post, then copy the full address from the address bar");
+      throw new Error("Reddit's short share links (…/s/…) can't be followed from a web page" + (pc.key ? '' : ' (the PC helper can follow them when it\'s on)') + '. Open the post, then copy the full address from the address bar');
     }
     if (/^https?:\/\/i\.imgur\.com\/\w+\.gifv/i.test(url)) url = url.replace(/\.gifv/i, '.mp4');
     if (isHlsUrl(url)) { addVideo({ url, hls: true, label: niceName(url) }); return; }
@@ -3252,6 +3353,24 @@ async function addFromText(text) {
     console.error('[depth3d]', e);
   }
 }
+// save the current image, GIF or video to this device (the original file, or the upscaled image)
+async function saveCurrent() {
+  const it = items[current];
+  if (!it) return;
+  let blob = it.blob || it.file || null;
+  try {
+    if (!blob && it.url && !it.hls) { setStatus('Downloading…'); blob = await (await fetchAny(it.url)).r.blob(); }
+  } catch (e) { setStatus('Could not download it: ' + e.message); return; }
+  if (!blob) { setStatus("This one is a stream, so there's no single file to save."); return; }
+  const ext = { 'image/gif': 'gif', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/avif': 'avif', 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov' }[blob.type] || (it.type === 'video' ? 'mp4' : 'bin');
+  const base = (it.file?.name || it.label || 'depth3d').replace(/\.[a-z0-9]{2,4}$/i, '').replace(/[^\w\- ]+/g, ' ').trim().slice(0, 80) || 'depth3d';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = `${base}.${ext}`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  setStatus(`Saved ${a.download} to your downloads.`);
+}
+$('#btnSave').addEventListener('click', saveCurrent);
 function addFile(f) {
   if (f.type.startsWith('video/')) addVideo({ file: f, label: f.name });
   else if (f.type.startsWith('image/')) addBlob(f, { label: f.name || 'pasted image' });
