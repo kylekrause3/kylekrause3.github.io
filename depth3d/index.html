@@ -47,6 +47,12 @@
   .controls input[type=range] { width:100%; }
   .controls select { width:100%; }
   video#sbsVideo { display:none; }
+  .pcrow { display:flex; gap:6px; align-items:center; }
+  #pcCode { font-size:34px; letter-spacing:4px; font-variant-numeric:tabular-nums; text-align:center; margin:12px 0; }
+  dialog#pcDialog { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:12px; padding:16px; width:min(460px, 92vw); }
+  dialog#pcDialog::backdrop { background:rgba(0,0,0,.55); }
+  dialog#pcDialog h3 { margin:0 0 6px; font-size:16px; }
+  dialog#pcDialog p { margin:0 0 10px; color:var(--dim); font-size:13px; }
   dialog#picker { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:12px; padding:16px; width:min(560px, 92vw); }
   dialog#picker::backdrop { background:rgba(0,0,0,.55); }
   dialog#picker h3 { margin:0 0 4px; font-size:16px; }
@@ -108,6 +114,16 @@
       <label class="check"><input id="cEdges" type="checkbox"> Clean up edges (cut stretched outlines and fill behind them)</label>
       <label>Your own CORS proxy (optional; none is used unless you set one) <input id="tProxy" type="text" placeholder="https://my-proxy.example/?url={url}" style="width:100%;margin-top:3px"></label>
       <label class="check"><input id="cKeep" type="checkbox"> Keep my library between visits</label>
+      <label>PC helper (optional, runs bigger models on your computer) <span id="pcState" style="color:var(--dim)"></span></label>
+      <div class="pcrow"><input id="tPcAddr" type="text" inputmode="url" autocomplete="off" placeholder="PC address, e.g. 192.168.1.20"><button id="btnPcPair">Pair</button></div>
+      <div id="pcPaired" hidden>
+        <label class="check"><input id="cPcUse" type="checkbox"> Use the PC for depth and upscaling when it's on</label>
+        <label>PC model for images</label>
+        <select id="sPcModel"></select>
+        <label>PC model for GIFs and videos</label>
+        <select id="sPcVideo"></select>
+        <div class="pcrow" style="margin-top:6px"><button id="btnPcCheck">Check connection</button><button id="btnPcForget">Forget this PC</button></div>
+      </div>
     </div>
     <details>
       <summary>Controls and tips</summary>
@@ -132,6 +148,12 @@
   </aside>
 </main>
 <video id="sbsVideo" muted playsinline></video>
+<dialog id="pcDialog">
+  <h3>Pair with your PC</h3>
+  <p id="pcMsg"></p>
+  <div id="pcCode" hidden></div>
+  <div class="pcrow"><button id="pcMatch" class="primary" hidden>Codes match</button><button id="pcCancel">Cancel</button></div>
+</dialog>
 <dialog id="picker">
   <h3 id="pickTitle">Which video?</h3>
   <p id="pickSub"></p>
@@ -188,7 +210,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // ======================================================================
 // Settings
 // ======================================================================
-const DEFAULTS = { strength: 0.30, focus: 0.15, size: 1.6, distance: 1.8, quality: 'balanced', edges: true, keep: true, shuffle: false, customProxy: '', upscaler: 'x2', upscaleDepth: true, autoUpscale: false };
+const DEFAULTS = { strength: 0.30, focus: 0.15, size: 1.6, distance: 1.8, quality: 'balanced', edges: true, keep: true, shuffle: false, customProxy: '', upscaler: 'x2', upscaleDepth: true, autoUpscale: false, pcUse: true, pcModel: 'auto', pcVideo: 'auto' };
 const settings = (() => {
   try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem('d3d-settings') || '{}') }; }
   catch { return { ...DEFAULTS }; }
@@ -723,6 +745,18 @@ export function createHandler(post) {
         post({ type: 'result', id: m.id, ...r }, r.results.map((x) => x.data));
         return;
       }
+      if (m.type === 'refine') {
+        // depth computed elsewhere (the PC helper): same normalisation and edge refinement as local depth
+        const info = {}, t0 = performance.now(), results = [];
+        for (let i = 0; i < m.bitmaps.length; i++) {
+          const b = m.bitmaps[i];
+          results.push(await refine(new Float32Array(m.lows[i]), m.lw, m.lh, b, b.width, b.height, m.refine, m.range, info));
+        }
+        m.bitmaps.forEach((b) => b.close());
+        results.forEach((x) => { x.data = x.data.buffer; });
+        post({ type: 'result', id: m.id, results, inferMs: 0, refineMs: (performance.now() - t0) / Math.max(1, results.length), refine: info.refine || 'off', batch: results.length }, results.map((x) => x.data));
+        return;
+      }
       if (m.type === 'upscale') {
         const r = await upscaleBatch(m, post);
         post({ type: 'result', id: m.id, ...r }, r.results.map((x) => x.data));
@@ -802,7 +836,17 @@ const engine = {
   load(model) { return this.request({ type: 'load', ...this.args(model) }); },
   // depth for one or more same-size frames in a single model call; bitmaps are transferred (consumed).
   // Each result is a Uint8Array depth map (255 = near) plus that frame's raw depth range.
+  lastVia: 'headset',
   async depthBatch(bitmaps, { model = 'small', size = 392, range = null, refine = true } = {}) {
+    if (pc.usable()) {
+      try { const out = await pc.depthBatch(bitmaps, { size, range, refine }); this.lastVia = 'pc'; return out; }
+      catch (e) {
+        if (bitmaps.some((b) => !b.width)) throw e; // the frames were already handed over; nothing to fall back with
+        pc.fail(e);
+      }
+    }
+    this.lastVia = 'headset';
+    diag['Depth runs on'] = 'this headset';
     const r = await this.request({ type: 'depth', ...this.args(model), size, range, refine, bitmaps }, bitmaps);
     if (r.refine !== 'off') diag['Depth refine'] = r.refine === 'GPU' ? 'GPU compute shader (WebGPU)' : 'CPU (WebGPU compute unavailable)';
     if (r.batch > 1) diag['Batching'] = `up to ${r.batch} frames per model call`;
@@ -817,6 +861,361 @@ const engine = {
     return r.results.map((x) => ({ data: new Uint8ClampedArray(x.data), width: x.width, height: x.height }));
   },
 };
+// ======================================================================
+// PC helper: an optional computer on your network (depth3d_helper.py) that runs bigger models.
+// Pairing agrees on a key with ECDH; the headset commits to its key first and both screens show a
+// 6-digit code that you confirm on both, so nothing in between can pair. Every request and reply
+// after that is encrypted and authenticated with AES-256-GCM. If the PC is off or unreachable,
+// everything quietly runs on the headset as before.
+// ======================================================================
+const PC_PORT = 8977;
+const utf8 = (s) => new TextEncoder().encode(s);
+const b64 = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+function concatBytes(...arrs) {
+  const out = new Uint8Array(arrs.reduce((a, b) => a + b.byteLength, 0));
+  let o = 0;
+  for (const a of arrs) { out.set(a, o); o += a.byteLength; }
+  return out;
+}
+// framing: 4-byte big-endian header length, JSON header, then the binary parts back to back
+function pcPack(header, parts) {
+  const h = utf8(JSON.stringify({ ...header, parts: parts.map((p) => p.byteLength) }));
+  const len = new Uint8Array(4); new DataView(len.buffer).setUint32(0, h.length);
+  return concatBytes(len, h, ...parts);
+}
+function pcUnpack(u8) {
+  const n = new DataView(u8.buffer, u8.byteOffset, u8.byteLength).getUint32(0);
+  const header = JSON.parse(new TextDecoder().decode(u8.subarray(4, 4 + n)));
+  const parts = [];
+  let o = 4 + n;
+  for (const ln of header.parts || []) { parts.push(u8.subarray(o, o + ln)); o += ln; }
+  return [header, parts];
+}
+let H2F = null;
+function halfToFloat(bytes) { // little-endian float16 -> Float32Array
+  if (!H2F) {
+    H2F = new Float32Array(65536);
+    for (let h = 0; h < 65536; h++) {
+      const s = h & 0x8000 ? -1 : 1, e = (h >> 10) & 31, f = h & 1023;
+      H2F[h] = e === 0 ? s * f * 2 ** -24 : e === 31 ? (f ? 0 : s * 65504) : s * (1 + f / 1024) * 2 ** (e - 15);
+    }
+  }
+  const u16 = new Uint16Array(bytes.slice().buffer), out = new Float32Array(u16.length);
+  for (let i = 0; i < u16.length; i++) out[i] = H2F[u16[i]];
+  return out;
+}
+async function encodeJpeg(bmp, quality = 0.92) {
+  const c = new OffscreenCanvas(bmp.width, bmp.height);
+  c.getContext('2d').drawImage(bmp, 0, 0);
+  return new Uint8Array(await (await c.convertToBlob({ type: 'image/jpeg', quality })).arrayBuffer());
+}
+function pcBase(addr) {
+  let a = String(addr || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+  if (!a) throw new Error('Enter the address the helper shows on your PC, e.g. 192.168.1.20');
+  if (!/:\d+$/.test(a)) a += ':' + PC_PORT;
+  return 'http://' + a;
+}
+// which address space the PC is in, so the browser can check it and allow plain http to it
+function pcSpace(url) {
+  const h = new URL(url).hostname.replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || h === '::1' || /^127\./.test(h)) return 'loopback';
+  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(h) || h.endsWith('.local') || /^f[cd]/i.test(h)) return 'local';
+  return null;
+}
+function pcFetch(url, init = {}, ms = 15000) {
+  const opts = { ...init, mode: 'cors', credentials: 'omit', cache: 'no-store', signal: AbortSignal.timeout(ms) };
+  const space = pcSpace(url);
+  if (space) opts.targetAddressSpace = space;
+  return fetch(url, opts);
+}
+class PcDown extends Error {}
+async function pcReachHelp(url) {
+  let denied = false;
+  try { denied = (await navigator.permissions.query({ name: pcSpace(url) === 'loopback' ? 'loopback-network' : 'local-network' })).state === 'denied'; } catch (e) {}
+  if (denied) return 'This site is blocked from your local network. Allow "Local network access" for it in the browser\'s site settings, then try again.';
+  return `Couldn't reach the helper at ${url.replace('http://', '')}. Check that depth3d_helper.py is running, the address matches what it prints, both devices are on the same Wi-Fi, and allow the browser's local network prompt if it appears. On Windows, allow Python through the firewall for private networks.`;
+}
+const pcStore = {
+  db: null,
+  async open() {
+    if (!this.db) this.db = await new Promise((res, rej) => {
+      const r = indexedDB.open('depth3d-pc', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+    });
+    return this.db;
+  },
+  async op(mode, fn) {
+    const db = await this.open();
+    return new Promise((res, rej) => { const r = fn(db.transaction('kv', mode).objectStore('kv')); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  },
+  get(k) { return this.op('readonly', (s) => s.get(k)); },
+  put(k, v) { return this.op('readwrite', (s) => s.put(v, k)); },
+  del(k) { return this.op('readwrite', (s) => s.delete(k)); },
+};
+
+const pc = {
+  url: '', id: '', name: '', key: null, info: null, downUntil: 0, lastError: '', warned: false, prepared: new Set(),
+  usable() { return !!(settings.pcUse && this.key && this.info && Date.now() >= this.downUntil); },
+  modelId() {
+    const list = (this.info?.models?.depth || []).filter((m) => m.available !== false);
+    return list.some((m) => m.id === settings.pcModel) ? settings.pcModel : (this.info?.models?.default_depth || 'da2-large');
+  },
+  // the PC's video model for GIFs and videos (steady from frame to frame), or null for frame by frame
+  videoId() {
+    const list = (this.info?.models?.video || []).filter((m) => m.available);
+    if (!list.length || settings.pcVideo === 'frames') return null;
+    return list.some((m) => m.id === settings.pcVideo) ? settings.pcVideo : (this.info.models.default_video || list[0].id);
+  },
+  shortLabel(id = this.modelId(), kind = 'depth') {
+    const m = (this.info?.models?.[kind] || []).find((x) => x.id === id);
+    return (m ? m.label : id).replace('Video Depth Anything', 'VDA').replace('Depth Anything 3 Mono Large', 'DA3 Mono')
+      .replace('Depth Anything V2', 'DA2').replace('Apple ', '');
+  },
+  async init() {
+    try {
+      const rec = await pcStore.get('pairing');
+      if (rec?.key) Object.assign(this, { url: rec.url, id: rec.id, name: rec.name, key: rec.key });
+    } catch (e) { console.warn('[depth3d] PC pairing could not be read', e); }
+    this.render();
+    if (this.key) this.refresh(true);
+    // notice when the PC comes back (or turns up after the page loaded)
+    setInterval(() => { if (this.key && settings.pcUse && !this.usable() && Date.now() >= this.downUntil && document.visibilityState === 'visible') this.refresh(true); }, 30000);
+  },
+  render() {
+    $('#pcPaired').hidden = !this.key;
+    $('#cPcUse').checked = !!settings.pcUse;
+    $('#btnPcPair').textContent = this.key ? 'Pair again' : 'Pair';
+    if (this.url && !$('#tPcAddr').value) $('#tPcAddr').value = this.url.replace('http://', '').replace(':' + PC_PORT, '');
+    let state;
+    if (!this.key) state = '· not paired';
+    else if (this.info && Date.now() >= this.downUntil) state = `· connected to ${this.info.name} (${this.info.device})`;
+    else state = `· paired with ${this.name || 'your PC'}, ${this.lastError ? 'offline: ' + this.lastError : 'checking…'}`;
+    $('#pcState').textContent = state;
+    diag['PC helper'] = state.replace(/^· /, ''); renderDiag();
+    const size = (mb) => (mb >= 1000 ? (mb / 1000).toFixed(1) + ' GB' : mb + ' MB');
+    const fill = (sel, list, current, extra = []) => {
+      sel.innerHTML = '';
+      for (const [value, text] of extra) { const o = document.createElement('option'); o.value = value; o.textContent = text; sel.appendChild(o); }
+      for (const m of list) {
+        const o = document.createElement('option');
+        o.value = m.id;
+        o.disabled = m.available === false;
+        o.textContent = m.available === false ? `${m.label} (run install_extras on the PC to add it)`
+          : `${m.label}: ${m.note}${m.cached ? '' : ` (downloads ~${size(m.mb)} to the PC first time)`}`;
+        sel.appendChild(o);
+      }
+      sel.value = current;
+    };
+    const models = this.info?.models;
+    if (models) {
+      fill($('#sPcModel'), models.depth, this.modelId());
+      const vids = models.video || [], auto = vids.find((m) => m.id === models.default_video);
+      fill($('#sPcVideo'), vids, this.videoId() && settings.pcVideo !== 'auto' ? this.videoId() : (auto ? 'auto' : 'frames'), [
+        ...(auto ? [['auto', `Automatic: ${auto.label} for this PC's graphics card`]] : []),
+        ['frames', 'Same as images, one frame at a time'],
+      ]);
+    } else {
+      for (const id of ['#sPcModel', '#sPcVideo']) if (!$(id).options.length) { const o = document.createElement('option'); o.textContent = '(connect to see models)'; $(id).appendChild(o); }
+    }
+  },
+  async call(op, params = {}, parts = [], ms = 60000) {
+    if (!this.key) throw new PcDown('not paired');
+    const rid = Array.from(crypto.getRandomValues(new Uint8Array(9)), (b) => b.toString(16).padStart(2, '0')).join('');
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: utf8('d3d-req|' + this.id) }, this.key, pcPack({ op, ts: Date.now(), rid, ...params }, parts)));
+    let res;
+    try {
+      res = await pcFetch(this.url + '/v1/rpc', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream', 'X-D3D-Device': this.id }, body: concatBytes(iv, ct) }, ms);
+    } catch (e) { throw new PcDown(e.name === 'TimeoutError' ? 'the PC took too long to answer' : 'the PC is unreachable'); }
+    if (res.status === 401) throw new PcDown('the PC no longer knows this headset; pair again');
+    if (res.status === 409) throw new PcDown('the PC and headset clocks disagree by more than 15 minutes');
+    if (!res.ok) throw new PcDown(`the PC answered with error ${res.status}`);
+    const buf = new Uint8Array(await res.arrayBuffer());
+    const pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.subarray(0, 12), additionalData: utf8('d3d-res|' + this.id + '|' + rid) }, this.key, buf.subarray(12)));
+    const [h, out] = pcUnpack(pt);
+    if (!h.ok) throw new Error(h.error || 'the PC could not do that');
+    return [h, out];
+  },
+  async refresh(quiet) {
+    if (!this.key) return false;
+    try {
+      const [h] = await this.call('hello', {}, [], 8000);
+      this.info = h; this.downUntil = 0; this.lastError = ''; this.warned = false;
+      this.render(); updateCounts();
+      if (!quiet) setStatus(`PC helper connected: ${h.name}, ${h.device}.`);
+      return true;
+    } catch (e) {
+      this.fail(e, quiet);
+      return false;
+    }
+  },
+  // something went wrong: work on the headset for a while (connection problems) or just this once
+  fail(e, quiet) {
+    const msg = String(e?.message || e);
+    console.warn('[depth3d] PC helper:', msg);
+    if (e instanceof PcDown) {
+      this.downUntil = Date.now() + 30000; this.lastError = msg;
+      if (!quiet && !this.warned) setStatus(`PC helper: ${msg}. Working on the headset instead.`);
+      this.warned = true;
+    } else {
+      diag['PC helper last error'] = msg;
+      if (!quiet) setStatus(`PC helper couldn't do that (${msg}); doing it on the headset.`);
+    }
+    this.render(); updateCounts();
+  },
+  async prepare(model, kind = 'depth') {
+    if (this.prepared.has(model)) return;
+    const m = (this.info?.models?.[kind] || []).find((x) => x.id === model);
+    if (m) setStatus(m.cached ? `PC is loading ${m.label}…` : `PC is downloading ${m.label} (about ${m.mb >= 1000 ? (m.mb / 1000).toFixed(1) + ' GB' : m.mb + ' MB'}, first time only)…`);
+    await this.call('prepare', { model }, [], 45 * 60 * 1000);
+    this.prepared.add(model);
+    if (m && !m.cached) { m.cached = true; this.render(); }
+  },
+  async depthBatch(bitmaps, { size, range, refine }) {
+    const model = this.modelId();
+    await this.prepare(model);
+    const jpgs = await Promise.all(bitmaps.map((b) => encodeJpeg(b)));
+    const t0 = performance.now();
+    const [h, parts] = await this.call('depth', { model, size }, jpgs, 3 * 60 * 1000);
+    const net = (performance.now() - t0) / bitmaps.length;
+    const lows = parts.map(halfToFloat);
+    const r = await engine.request({ type: 'refine', lows: lows.map((l) => l.buffer), lw: h.w, lh: h.h, range, refine, bitmaps }, [...lows.map((l) => l.buffer), ...bitmaps]);
+    diag['Depth runs on'] = `PC: ${h.model}, ${h.w}×${h.h}, ${h.ms} ms per frame on the PC, ${Math.round(net)} ms with the trip`;
+    if (r.refine !== 'off') diag['Depth refine'] = r.refine === 'GPU' ? 'GPU compute shader (WebGPU)' : 'CPU (WebGPU compute unavailable)';
+    renderDiag();
+    return r.results.map((x) => ({ data: new Uint8Array(x.data), width: x.width, height: x.height, lo: x.lo, hi: x.hi, inferMs: net, totalMs: net + r.refineMs }));
+  },
+  // a whole GIF or video on the PC's video model: send every frame, then get depth back for all of
+  // them, worked out together so it stays steady. Bitmaps passed to add() are consumed.
+  async sequence(model) {
+    await this.prepare(model, 'video');
+    const [h] = await this.call('seq_begin', { model }, [], 20000);
+    const seq = h.seq, self = this;
+    return {
+      async add(bitmaps) {
+        const jpgs = await Promise.all(bitmaps.map((b) => encodeJpeg(b, 0.9)));
+        bitmaps.forEach((b) => b.close());
+        for (let i = 0; i < jpgs.length; i += 16) await self.call('seq_add', { seq }, jpgs.slice(i, i + 16), 60000);
+      },
+      async finish(onProgress) {
+        const [r] = await self.call('seq_run', { seq }, [], 60 * 60 * 1000);
+        const maps = [];
+        for (let i = 0; i < r.n; i += 32) {
+          const [, parts] = await self.call('seq_get', { seq, start: i, count: 32 }, [], 120000);
+          for (const p of parts) maps.push(p.slice());
+          onProgress?.(maps.length, r.n);
+        }
+        this.end();
+        diag['Depth runs on'] = `PC: ${r.model}, ${r.w}×${r.h}, whole clip at once, ${r.ms} ms per frame on the PC (model size ${r.size})`; renderDiag();
+        return { maps, w: r.w, h: r.h, model: r.model };
+      },
+      end() { self.call('seq_end', { seq }, [], 5000).catch(() => {}); },
+    };
+  },
+  async upscale(blob, key) {
+    await this.prepare(key, 'upscale');
+    const send = async (bytes) => this.call('upscale', { model: key, max: UPSCALE_MAX }, [bytes], 15 * 60 * 1000);
+    let h, parts;
+    try { [h, parts] = await send(new Uint8Array(await blob.arrayBuffer())); }
+    catch (e) {
+      if (e instanceof PcDown || !/identify|decode|format|cannot/i.test(e.message)) throw e;
+      // a format the PC can't read (AVIF, HEIC…): send it as PNG instead
+      const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+      const c = new OffscreenCanvas(bmp.width, bmp.height); c.getContext('2d').drawImage(bmp, 0, 0); bmp.close();
+      [h, parts] = await send(new Uint8Array(await (await c.convertToBlob({ type: 'image/png' })).arrayBuffer()));
+    }
+    return { blob: new Blob([parts[0]], { type: 'image/webp' }), w: h.w, h: h.h, ms: h.ms, model: h.model };
+  },
+  async pair(addr) {
+    const dlg = $('#pcDialog'), msg = $('#pcMsg'), code = $('#pcCode'), match = $('#pcMatch'), cancel = $('#pcCancel');
+    const show = (text) => { msg.textContent = text; };
+    code.hidden = true; match.hidden = true; match.disabled = false; cancel.textContent = 'Cancel';
+    let closed = false, session = null, url;
+    const onClose = new Promise((res) => { cancel.onclick = () => { closed = true; res(); }; dlg.oncancel = (e) => { e.preventDefault(); closed = true; res(); }; });
+    if (!dlg.open) dlg.showModal();
+    try {
+      url = pcBase(addr);
+      show(`Connecting to ${url.replace('http://', '')}…`);
+      let info;
+      try { info = await (await pcFetch(url + '/v1/info', {}, 8000)).json(); }
+      catch (e) { throw new Error(await pcReachHelp(url)); }
+      if (info?.app !== 'depth3d-helper') throw new Error("Something answered at that address, but it isn't the Depth3D helper.");
+      const post = async (path, body) => {
+        const r = await pcFetch(url + path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, 10000);
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.error || `The helper refused (${r.status}).`);
+        return j;
+      };
+      // 1. commit to our key, 2. get the PC's key, 3. reveal ours
+      const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+      const cpub = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
+      const commit = new Uint8Array(await crypto.subtle.digest('SHA-256', cpub));
+      const name = /Quest 3/.test(navigator.userAgent) ? 'Quest 3' : /Quest/.test(navigator.userAgent) ? 'Quest' : 'Browser';
+      const c1 = await post('/v1/pair/commit', { commit: b64(commit), name });
+      session = c1.session;
+      const spub = unb64(c1.spub);
+      await post('/v1/pair/reveal', { session, cpub: b64(cpub) });
+      const peer = await crypto.subtle.importKey('raw', spub, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+      const shared = await crypto.subtle.deriveBits({ name: 'ECDH', public: peer }, kp.privateKey, 256);
+      const hk = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveBits']);
+      const okm = new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: utf8('depth3d-pair-v1'), info: concatBytes(cpub, spub) }, hk, 36 * 8));
+      const key = await crypto.subtle.importKey('raw', okm.slice(0, 32), 'AES-GCM', false, ['encrypt', 'decrypt']);
+      const n = (((okm[32] << 24) | (okm[33] << 16) | (okm[34] << 8) | okm[35]) >>> 0) % 1000000;
+      okm.fill(0);
+      const digits = String(n).padStart(6, '0');
+      code.textContent = digits.slice(0, 3) + ' ' + digits.slice(3); code.hidden = false; match.hidden = false;
+      show('Your PC now shows a code too. If both codes are the same, tap Codes match here and type y on the PC. If they differ, cancel.');
+      let tapped = false;
+      match.onclick = () => { tapped = true; match.disabled = true; show('Now type y on the PC and press Enter…'); };
+      // wait for both: your tap here and your y on the PC
+      let st = null;
+      for (const t0 = Date.now(); !closed; ) {
+        st = await post('/v1/pair/status', { session }).catch(() => null);
+        if (st?.status === 'rejected') throw new Error('The PC refused the pairing.');
+        if (st?.status === 'expired' || Date.now() - t0 > 170000) throw new Error('Pairing timed out. Try again.');
+        if (st?.status === 'accepted') {
+          if (tapped) break;
+          if (!match.disabled) show('The PC confirmed. Tap Codes match if the codes are the same.');
+        }
+        await Promise.race([new Promise((r) => setTimeout(r, 800)), onClose]);
+      }
+      if (closed) throw new Error('cancelled');
+      const cf = unb64(st.confirm);
+      try { await crypto.subtle.decrypt({ name: 'AES-GCM', iv: cf.subarray(0, 12), additionalData: utf8('d3d-confirm|' + st.device_id) }, key, cf.subarray(12)); }
+      catch (e) { throw new Error("The PC's key didn't check out. Try pairing again."); }
+      Object.assign(this, { url, id: st.device_id, name: st.server_name, key, info: null, downUntil: 0, lastError: '', prepared: new Set() });
+      session = null;
+      await pcStore.put('pairing', { url, id: st.device_id, name: st.server_name, key, ts: Date.now() });
+      settings.pcUse = true; saveSettings();
+      dlg.close();
+      await this.refresh(false);
+    } catch (e) {
+      if (session) post2(url + '/v1/pair/cancel', { session });
+      if (closed || e.message === 'cancelled') { if (dlg.open) dlg.close(); return; }
+      code.hidden = true; match.hidden = true; cancel.textContent = 'Close';
+      show(String(e.message || e));
+      cancel.onclick = () => dlg.close();
+    } finally { this.render(); }
+    function post2(u, body) { pcFetch(u, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, 5000).catch(() => {}); }
+  },
+  async forget() {
+    try { await pcStore.del('pairing'); } catch (e) {}
+    Object.assign(this, { url: '', id: '', name: '', key: null, info: null, downUntil: 0, lastError: '', prepared: new Set() });
+    $('#tPcAddr').value = '';
+    this.render(); updateCounts();
+    setStatus('Forgot the PC on this headset. To remove the headset on the PC too, type  forget all  in the helper window.');
+  },
+};
+// what an item's depth was made with, shown on its thumbnail
+function qualityTag(onPc = engine.lastVia === 'pc', label = pc.shortLabel()) { return onPc ? `${settings.quality}, PC ${label}` : settings.quality; }
+// what Redo depth would make this item with right now
+function expectedTag(item) {
+  if (!pc.usable()) return settings.quality;
+  const vid = item && item.type !== 'image' ? pc.videoId() : null;
+  return vid ? qualityTag(true, pc.shortLabel(vid, 'video')) : qualityTag(true);
+}
 // downscale (on the browser's fast path) to what the worker needs; throws SecurityError for CORS-blocked video
 function scaledBitmap(src, w, h, maxSide) {
   const s = Math.min(1, maxSide / Math.max(w, h));
@@ -995,7 +1394,7 @@ async function processImage(item) {
     item.ms = Math.round(performance.now() - t0);
     diag['Last still'] = `${item.ms} ms total (model ${Math.round(r.inferMs)} ms, ${r.width}×${r.height}, ${settings.quality})`; renderDiag();
     item.depth = { data: r.data, width: r.width, height: r.height };
-    item.quality = settings.quality;
+    item.quality = qualityTag();
     item.status = 'ready';
     updateThumb(item);
     setStatus(`Depth ready in ${item.ms} ms.`);
@@ -1033,6 +1432,16 @@ async function runUpscales() {
 }
 async function upscaleItem(item) {
   const key = UPSCALERS[settings.upscaler] ? settings.upscaler : 'x2', S = UPSCALERS[key].scale;
+  if (pc.usable()) {
+    try {
+      item.upProgress = 'on the PC'; updateThumb(item);
+      if (items[current] === item) setStatus(`Upscaling ×${S} on the PC…`);
+      const r = await pc.upscale(item.blob, key);
+      if (!items.includes(item)) return;
+      diag['Upscaler'] = `PC: ${r.model} → ${r.w}×${r.h} in ${fmtTime(r.ms / 1000)}`; renderDiag();
+      return finishUpscale(item, r.blob, S, r.w, r.h);
+    } catch (e) { pc.fail(e); item.upProgress = ''; updateThumb(item); }
+  }
   const src = await createImageBitmap(item.blob, { imageOrientation: 'from-image' });
   // keep the result within UPSCALE_MAX: shrink the input first if it's already large
   const k = Math.min(1, (UPSCALE_MAX / S) / Math.max(src.width, src.height));
@@ -1071,6 +1480,9 @@ async function upscaleItem(item) {
   const blob = await new Promise((res) => out.toBlob(res, 'image/webp', 0.95));
   out.width = out.height = 0;
   diag['Upscaler'] = `×${S}: ${tiles.length} tiles in ${fmtTime((performance.now() - t0) / 1000)} → ${iw * S}×${ih * S}`; renderDiag();
+  return finishUpscale(item, blob, S, iw * S, ih * S);
+}
+async function finishUpscale(item, blob, S, ow, oh) {
   // swap in the sharper image
   item.blob = blob; item.upscaled = S;
   const wasCurrent = items[current] === item;
@@ -1081,7 +1493,7 @@ async function upscaleItem(item) {
     item.status = 'queued'; pending.manual.push(item); pump();
   } else persist(item);
   if (wasCurrent) { current = -1; await select(items.indexOf(item)); }
-  setStatus(`Upscaled ×${S} to ${iw * S}×${ih * S}${settings.upscaleDepth ? '; recalculating depth' : ''}.`);
+  setStatus(`Upscaled ×${S} to ${ow}×${oh}${settings.upscaleDepth ? '; recalculating depth' : ''}.`);
 }
 
 // ---------- animated GIF / WebP / APNG ----------
@@ -1201,6 +1613,11 @@ async function processAnim(item) {
     await ensureMedia(item);
     const p = preset();
     const n = item.frames.length;
+    const vid = pc.usable() ? pc.videoId() : null;
+    if (vid) {
+      try { await processAnimOnPc(item, vid, p); return; }
+      catch (e) { pc.fail(e); item.progress = ''; }
+    }
     const t0 = performance.now(); let done = 0;
     for (let i = 0; i < n;) {
       if (!items.includes(item)) return;
@@ -1222,8 +1639,11 @@ async function processAnim(item) {
       // let newly pasted stills jump ahead, then carry on
       if (pending.manual.length && i < n) { item.status = 'queued'; pending.manual.push(item); updateThumb(item); return; }
     }
-    item.animDone = true; item.status = 'ready'; item.quality = settings.quality;
-    if (items[current] === item) { anim.start = performance.now(); anim.paused = false; anim.idx = -1; updateCounts(); } // play from the start
+    // frame-by-frame depth drifts in scale; line the frames up with each other, then smooth over time
+    const st = stabilizeFrames(item.frameDepth);
+    diag['GIF steadying'] = `${n} frames lined up${st.cuts ? ` (${st.cuts} scene change${st.cuts > 1 ? 's' : ''})` : ''} and smoothed in ${st.ms.toFixed(1)} ms`;
+    item.animDone = true; item.status = 'ready'; item.quality = qualityTag();
+    if (items[current] === item) { anim.start = performance.now(); anim.paused = false; anim.idx = -1; if (item.tex) applyDepth(item); updateCounts(); } // play from the start
     const per = done ? Math.round((performance.now() - t0) / done) : 0;
     if (done) { diag['Video/GIF depth'] = `GIF: ${per} ms per frame, ${item.dW}×${item.dH}`; renderDiag(); }
     updateThumb(item);
@@ -1233,6 +1653,83 @@ async function processAnim(item) {
     item.status = 'error'; item.error = e?.message || String(e);
     updateThumb(item); setStatus('Animation error: ' + item.error);
   }
+}
+
+// GIF depth on the PC's video model: every frame goes over, depth comes back worked out together
+async function processAnimOnPc(item, vid, p) {
+  const n = item.frames.length, t0 = performance.now(), here = () => items[current] === item;
+  const seq = await pc.sequence(vid);
+  try {
+    for (let i = 0; i < n; i += 16) {
+      if (!items.includes(item)) { seq.end(); return; }
+      const bms = await Promise.all(item.frames.slice(i, i + 16).map((f) => scaledBitmap(f.bmp, f.bmp.width, f.bmp.height, p.video)));
+      await seq.add(bms);
+      item.progress = `to PC ${Math.min(n, i + 16)}/${n}`; updateThumb(item);
+      if (here()) setStatus(`Sending GIF frames to the PC: ${Math.min(n, i + 16)}/${n}`);
+    }
+    item.progress = 'on the PC'; updateThumb(item);
+    if (here()) setStatus(`PC is working out steady depth for all ${n} frames…`);
+    const r = await seq.finish((k) => { item.progress = `from PC ${k}/${n}`; updateThumb(item); });
+    if (!items.includes(item)) return;
+    if (r.maps.length !== n) throw new Error('the PC sent back the wrong number of frames');
+    item.frameDepth = r.maps; item.dW = r.w; item.dH = r.h; item.range = null; item.progress = '';
+    item.animDone = true; item.status = 'ready'; item.quality = qualityTag(true, pc.shortLabel(vid, 'video'));
+    if (here()) { anim.start = performance.now(); anim.paused = false; anim.idx = -1; if (item.tex) { showAnimFrame(item, 0); applyDepth(item); } updateCounts(); }
+    diag['Video/GIF depth'] = `GIF: ${n} frames on the PC in ${fmtTime((performance.now() - t0) / 1000)}, ${r.w}×${r.h}`; renderDiag();
+    updateThumb(item);
+    setStatus(`Animation depth ready (${n} frames, steady depth from the PC).`);
+    persist(item);
+  } catch (e) { seq.end(); throw e; }
+}
+// Frame-by-frame depth comes out on a slightly different scale every frame, which looks like wobble.
+// Fit each frame to the one before it (depth' = a·depth + b, least squares on a sample of pixels),
+// put the whole set on one shared scale, then blend each frame with its neighbours (1-2-1).
+// A frame that doesn't resemble the previous one is a scene change and starts a fresh fit.
+function stabilizeFrames(frames) {
+  const t0 = performance.now(), n = frames.length;
+  if (n < 2) return { cuts: 0, ms: 0 };
+  const len = frames[0].length, step = Math.max(1, Math.floor(len / 20000));
+  const a = new Float64Array(n).fill(1), b = new Float64Array(n);
+  let cuts = 0;
+  for (let i = 1; i < n; i++) {
+    const f = frames[i], g = frames[i - 1], ap = a[i - 1], bp = b[i - 1];
+    let sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0, m = 0;
+    for (let k = 0; k < len; k += step) { const x = f[k], y = ap * g[k] + bp; sx += x; sy += y; sxx += x * x; sxy += x * y; syy += y * y; m++; }
+    const vx = sxx - (sx * sx) / m, vy = syy - (sy * sy) / m, cxy = sxy - (sx * sy) / m;
+    if (vx < 1 || vy < 1 || cxy / Math.sqrt(vx * vy) < 0.6) { cuts++; continue; } // scene change (or a flat frame): leave it as it is
+    const s = Math.min(3, Math.max(1 / 3, cxy / vx));
+    a[i] = s; b[i] = (sy - s * sx) / m;
+  }
+  // one shared range for all frames, so nothing is clipped
+  let lo = Infinity, hi = -Infinity;
+  for (let i = 0; i < n; i++) {
+    let mn = 255, mx = 0;
+    const f = frames[i];
+    for (let k = 0; k < len; k += step) { const v = f[k]; if (v < mn) mn = v; if (v > mx) mx = v; }
+    lo = Math.min(lo, a[i] * mn + b[i]); hi = Math.max(hi, a[i] * mx + b[i]);
+  }
+  const lut = new Uint8ClampedArray(256), k255 = 255 / Math.max(1e-6, hi - lo);
+  for (let i = 0; i < n; i++) {
+    for (let v = 0; v < 256; v++) lut[v] = (a[i] * v + b[i] - lo) * k255;
+    const f = frames[i];
+    for (let k = 0; k < len; k++) f[k] = lut[f[k]];
+  }
+  smoothFrames(frames);
+  return { cuts, ms: performance.now() - t0 };
+}
+// gentle temporal smoothing with the neighbours on both sides (1-2-1), which removes flicker without lag
+function smoothFrames(frames) {
+  const n = frames.length;
+  if (n < 3) return false;
+  if (smoothFramesSimd(frames)) return true;
+  const len = frames[0].length, prev = new Uint8Array(frames[0]), cur = new Uint8Array(len);
+  for (let i = 1; i < n - 1; i++) {
+    cur.set(frames[i]);
+    const nx = frames[i + 1], out = frames[i];
+    for (let k = 0; k < len; k++) out[k] = (prev[k] + 2 * cur[k] + nx[k] + 2) >> 2;
+    prev.set(cur);
+  }
+  return false;
 }
 
 // ---------- video: prepared ahead of time ----------
@@ -1343,7 +1840,10 @@ async function processVideo(item) {
     const s = Math.min(1, p.video / Math.max(v.videoWidth, v.videoHeight));
     const w = Math.max(2, Math.round(v.videoWidth * s)), h = Math.max(2, Math.round(v.videoHeight * s));
     const fps = Math.min(p.fps, Math.floor(VIDEO_MEM_BUDGET / (w * h)) / v.duration);
-    item.prep = { w, h, fps, next: 0, times: [], frames: [], los: [], his: [], queue: [], rate: 1, gen: 0, t0: performance.now(), busyMs: 0, done: 0 };
+    item.prep = { w, h, fps, next: 0, times: [], frames: [], los: [], his: [], queue: [], rate: 1, gen: 0, t0: performance.now(), busyMs: 0, done: 0, seq: null };
+    // with a PC video model the frames go to the PC and depth for the whole video comes back at the end
+    const vid = pc.usable() ? pc.videoId() : null;
+    if (vid) { try { item.prep.seq = await pc.sequence(vid); item.prep.seqLabel = pc.shortLabel(vid, 'video'); } catch (e) { pc.fail(e); } }
     if (fps < p.fps * 0.98) setStatus(`Long video: preparing depth at ${fps.toFixed(1)} frames per second so it fits in memory.`);
     v.muted = true; v.loop = false; v.pause(); v.currentTime = 0;
     await new Promise((r) => { v.onseeked = () => { v.onseeked = null; r(); }; setTimeout(r, 1500); });
@@ -1374,6 +1874,18 @@ async function processVideo(item) {
         if (v.paused && !ended && P.queue.length < VIDEO_BATCH) v.play().catch(() => {});
         if (!got.length) continue;
         const t0 = performance.now();
+        if (P.seq) {
+          try { await P.seq.add(got.map((x) => x.bmp)); }
+          catch (e) { pc.fail(e); P.gen++; v.pause(); item.prep = null; return processVideo(item); } // PC gone: start over on the headset
+          P.busyMs += performance.now() - t0;
+          got.forEach((x) => P.times.push(x.t)); P.done += got.length;
+          const frac = clamp(got[got.length - 1].t / v.duration, 0, 1);
+          item.progress = `to PC ${Math.round(frac * 100)}%`; updateThumb(item);
+          if (items[current] === item) setStatus(`Sending video frames to the PC: ${Math.round(frac * 100)}%`);
+          if (P.queue.length === 0 && P.rate < 4) { P.rate = Math.min(4, P.rate * 1.25); v.playbackRate = P.rate; }
+          if (pending.manual.length) { P.gen++; v.pause(); item.status = 'queued'; pending.manual.push(item); updateThumb(item); return; }
+          continue;
+        }
         const rs = await engine.depthBatch(got.map((x) => x.bmp), { size: p.vsize }); // each frame on its own scale; evened out in finishVideo
         P.busyMs += performance.now() - t0;
         rs.forEach((r, k) => { P.times.push(got[k].t); P.frames.push(r.data); P.los.push(r.lo); P.his.push(r.hi); });
@@ -1397,6 +1909,16 @@ async function processVideo(item) {
       await sleep(25);
     }
     P.gen++;
+    if (P.seq) {
+      try {
+        item.progress = 'on the PC'; updateThumb(item);
+        if (items[current] === item) setStatus(`PC is working out steady depth for all ${P.times.length} frames…`);
+        const r = await P.seq.finish((k, n) => { item.progress = `from PC ${k}/${n}`; updateThumb(item); });
+        if (r.maps.length !== P.times.length) throw new Error('the PC sent back the wrong number of frames');
+        P.frames = r.maps; P.los = r.maps.map(() => 0); P.his = r.maps.map(() => 1); P.steady = true;
+        item.dW = r.w; item.dH = r.h;
+      } catch (e) { pc.fail(e); P.seq.end(); P.gen++; v.pause(); item.prep = null; return processVideo(item); }
+    }
     finishVideo(item);
   } catch (e) {
     P.gen++;
@@ -1407,6 +1929,8 @@ async function processVideo(item) {
 function finishVideo(item) {
   const P = item.prep, n = P.frames.length, v = item.video;
   if (!n) { item.prep = null; return failVideo(item, 'no frames could be read from this video'); }
+  // depth from the PC's video model is already on one scale and steady: nothing to even out
+  if (!P.steady) {
   // 1) put every frame on a common depth scale: average each frame's range over about a second
   //    either side, so depth doesn't pulse between frames but still adapts across scene changes
   const win = Math.max(1, Math.round(P.fps * 0.75));
@@ -1426,21 +1950,13 @@ function finishVideo(item) {
   // 2) gentle temporal smoothing with the neighbours on both sides (1-2-1), which removes flicker without lag
   if (n > 2) {
     const t0 = performance.now();
-    const simd = smoothFramesSimd(P.frames);
-    if (!simd) {
-      const len = P.frames[0].length, prev = new Uint8Array(P.frames[0]), cur = new Uint8Array(len);
-      for (let i = 1; i < n - 1; i++) {
-        cur.set(P.frames[i]);
-        const nx = P.frames[i + 1], out = P.frames[i];
-        for (let k = 0; k < len; k++) out[k] = (prev[k] + 2 * cur[k] + nx[k] + 2) >> 2;
-        prev.set(cur);
-      }
-    }
+    const simd = smoothFrames(P.frames);
     diag['Video smoothing'] = `${n} frames in ${(performance.now() - t0).toFixed(1)} ms (${simd ? 'WebAssembly SIMD' : 'JavaScript'})`; renderDiag();
+  }
   }
   item.vTimes = Float64Array.from(P.times);
   item.vFrames = P.frames;
-  item.quality = settings.quality;
+  item.quality = P.steady ? qualityTag(true, P.seqLabel) : qualityTag();
   const secs = (performance.now() - P.t0) / 1000;
   diag['Video/GIF depth'] = `video: ${n} depth frames (${P.fps.toFixed(1)}/s of video) in ${fmtTime(secs)}, ${Math.round(P.busyMs / n)} ms each`; renderDiag();
   item.prep = null; item.progress = '';
@@ -1773,7 +2289,7 @@ function redoDepth(item) {
   if (item.type === 'anim') { item.frameDepth = new Array(item.frameDepth?.length || 0).fill(null); item.animDone = false; item.range = null; item.dW = 0; item.progress = ''; }
   if (item.type === 'video') { item.vFrames = null; item.vTimes = null; item.dW = 0; item.progress = ''; item._i0 = -1; }
   item.status = 'queued'; pending.manual.push(item); updateThumb(item);
-  if (items[current] === item) { depthMix.target = 0; setStatus(`Redoing depth at ${settings.quality} quality…`); }
+  if (items[current] === item) { depthMix.target = 0; setStatus(`Redoing depth at ${expectedTag(item)}…`); }
   updateCounts(); pump();
 }
 const canUpscale = (it) => it?.type === 'image' && canShow(it) && !it.upscaled && !it.upPending;
@@ -1819,7 +2335,7 @@ function updateCounts() {
   $('#btnPlay').hidden = !media;
   $('#btnUpscale').disabled = !canUpscale(cur);
   $('#btnRedo').disabled = !canRedo(cur);
-  $('#btnRedo').textContent = cur?.quality && cur.quality !== settings.quality ? `Redo depth (${settings.quality})` : 'Redo depth';
+  { const tag = expectedTag(cur); $('#btnRedo').textContent = cur?.quality && cur.quality !== tag ? `Redo depth (${tag})` : 'Redo depth'; }
   $('#btnUpscale').textContent = cur?.upPending ? 'Upscaling…' : cur?.upscaled ? `Upscaled ×${cur.upscaled}` : 'Upscale';
   $('#btnPlay').textContent = isPlaying() ? 'Pause' : 'Play';
   $('#seek').hidden = !media;
@@ -2799,6 +3315,22 @@ $('#sUpscaler').addEventListener('change', (e) => { settings.upscaler = e.target
 $('#cUpDepth').addEventListener('change', (e) => { settings.upscaleDepth = e.target.checked; saveSettings(); });
 $('#cAutoUp').addEventListener('change', (e) => { settings.autoUpscale = e.target.checked; saveSettings(); });
 $('#tProxy').addEventListener('change', (e) => { settings.customProxy = e.target.value.trim(); saveSettings(); });
+$('#btnPcPair').addEventListener('click', () => pc.pair($('#tPcAddr').value));
+$('#tPcAddr').addEventListener('keydown', (e) => { if (e.key === 'Enter') pc.pair(e.target.value); });
+$('#cPcUse').addEventListener('change', (e) => {
+  settings.pcUse = e.target.checked; saveSettings(); pc.render(); updateCounts();
+  if (settings.pcUse) pc.refresh(false); else setStatus('PC helper off: everything runs on the headset.');
+});
+$('#sPcVideo').addEventListener('change', (e) => {
+  settings.pcVideo = e.target.value; saveSettings(); updateCounts();
+  setStatus(settings.pcVideo === 'frames' ? 'GIFs and videos: the image model, one frame at a time.' : `GIFs and videos: ${pc.shortLabel(pc.videoId(), 'video')}. New ones use it; Redo depth reprocesses the current one.`);
+});
+$('#sPcModel').addEventListener('change', (e) => {
+  settings.pcModel = e.target.value; saveSettings(); updateCounts();
+  setStatus(`PC depth model: ${pc.shortLabel()}. New items use it; Redo depth reprocesses the current one.`);
+});
+$('#btnPcCheck').addEventListener('click', async () => { setStatus('Checking the PC helper…'); pc.downUntil = 0; await pc.refresh(false); });
+$('#btnPcForget').addEventListener('click', () => { if (confirm('Forget this PC? You can pair again any time.')) pc.forget(); });
 $('#cKeep').addEventListener('change', (e) => {
   settings.keep = e.target.checked; saveSettings();
   if (settings.keep) items.forEach(persist); else store.clear();
@@ -2822,6 +3354,7 @@ window.postMessage({ __d3d: 'fromViewer', type: 'viewer-ready' }, location.origi
 // Boot: restore the library, open ?src=, warm up the model while idle
 // ======================================================================
 (async () => {
+  pc.init(); // reconnect to a paired PC helper, if there is one
   const src = new URLSearchParams(location.search).get('src');
   if (src) history.replaceState(null, '', location.pathname); // so a reload doesn't add it again
   if (settings.keep) {
