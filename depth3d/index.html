@@ -184,7 +184,7 @@ const UPSCALE_MAX = 4096;  // longest side of an upscaled image
 const UPSCALE_TILE_CPU = 128; // tile size without WebGPU (with it, each upscaler's own larger tile is used)
 const UPSCALE_PAD = 8;     // overlap so tile seams don't show
 const VIDEO_BATCH = 4;           // video/GIF frames per model call
-const VIDEO_MEM_BUDGET = 260e6;   // bytes of prepared depth per video (longer videos get fewer depth frames per second)
+const VIDEO_MEM_BUDGET = 700e6;   // bytes of prepared depth per video (long videos get smaller depth first, then fewer frames)
 const VIDEO_DOWNLOAD_MAX = 400e6; // largest video fetched through your own proxy, if you set one
 const MAX_ITEMS = 40;           // library size
 const MAX_PENDING_AUTO = 8;     // auto-mode backlog before old ones are dropped
@@ -198,10 +198,11 @@ const SIZES = [1.2, 1.6, 2.4, 3.2];
 // still/video: longest side of the frame handed over, which is also the refined depth map resolution
 // vsize: model size for video and animation frames; fps: depth frames per second of video; mesh: 3D surface grid
 const PRESETS = {
-  fast:     { model: 'small', size: 266, still: 512,  video: 256, vsize: 266, fps: 10, mesh: 128 },
-  balanced: { model: 'small', size: 392, still: 768,  video: 384, vsize: 392, fps: 15, mesh: 200 },
-  high:     { model: 'small', size: 518, still: 1024, video: 448, vsize: 448, fps: 24, mesh: 300 },
-  ultra:    { model: 'base',  size: 518, still: 1024, video: 448, vsize: 448, fps: 24, mesh: 300 },
+  // video: depth size (longest side) for videos and GIFs; fps: depth for every video frame up to this rate
+  fast:     { model: 'small', size: 266, still: 512,  video: 384, vsize: 266, fps: 30, mesh: 128 },
+  balanced: { model: 'small', size: 392, still: 768,  video: 512, vsize: 392, fps: 30, mesh: 200 },
+  high:     { model: 'small', size: 518, still: 1024, video: 640, vsize: 518, fps: 60, mesh: 300 },
+  ultra:    { model: 'base',  size: 518, still: 1024, video: 640, vsize: 518, fps: 60, mesh: 300 },
 };
 
 const $ = (s) => document.querySelector(s);
@@ -253,7 +254,7 @@ function setStatus(msg) {
 const diag = {
   'WebGPU': 'checking…', 'shader-f16': '-', 'GPU': '-', 'WebXR VR / passthrough': 'checking…',
   'Depth runs in': '-', 'Inference backend': 'not loaded', 'Last still': '-', 'Video/GIF depth': '-',
-  'Depth refine': '-', 'Batching': '-', 'Upscaler': '-', 'Video smoothing': '-', 'XR': '-', 'Userscript bridge': 'not detected',
+  'Depth refine': '-', 'Batching': '-', 'Upscaler': '-', 'Video steadying': '-', 'XR': '-', 'Userscript bridge': 'not detected',
 };
 let gpuOk = false, gpuF16 = false;
 function renderDiag() {
@@ -1112,10 +1113,10 @@ const pc = {
     const [h] = await this.call('seq_begin', { model, w, h: h0 }, [], 20000); // depth comes back at w×h
     const seq = h.seq, self = this;
     return {
-      async add(bitmaps) {
+      async add(bitmaps, times = null) {
         const jpgs = await Promise.all(bitmaps.map((b) => encodeJpeg(b, 0.9)));
         bitmaps.forEach((b) => b.close());
-        for (let i = 0; i < jpgs.length; i += 16) await self.call('seq_add', { seq }, jpgs.slice(i, i + 16), 60000);
+        for (let i = 0; i < jpgs.length; i += 16) await self.call('seq_add', { seq, ...(times ? { times: times.slice(i, i + 16) } : {}) }, jpgs.slice(i, i + 16), 60000);
       },
       async finish(onProgress) {
         const [r] = await self.call('seq_run', { seq }, [], 60 * 60 * 1000);
@@ -1282,14 +1283,25 @@ async function persist(item) {
   const base = { key: item.key, type: item.type, ts: item.ts, url: item.url, label: item.label, thumb, quality: item.quality };
   if (item.type === 'image' && item.depth) store.put({ ...base, blob: item.blob, depth: item.depth, upscaled: item.upscaled || 0 });
   else if (item.type === 'anim' && item.animDone) store.put({ ...base, blob: item.blob, dW: item.dW, dH: item.dH, frameDepth: item.frameDepth });
-  else if (item.type === 'video' && item.vFrames) {
-    // keep prepared depth (and the file itself for local or proxied videos) if it's a sensible size
-    const depthBytes = item.vFrames.length * item.dW * item.dH;
-    const keepFile = item.file && item.file.size < 150e6;
+  else if (item.type === 'video' && (item.vFrames || item.vPacked)) {
+    // keep prepared depth (and the file itself for local or proxied videos)
+    const keepFile = item.file && item.file.size < 300e6;
     if (!item.url && !keepFile) return;
+    let packed = item.vPacked;
+    if (!packed) { try { packed = await packFrames(item.vFrames); } catch (e) { console.warn('[depth3d] could not pack video depth', e); } }
     store.put({ ...base, hls: item.hls, file: keepFile ? item.file : null,
-      ...(depthBytes < 200e6 ? { vTimes: item.vTimes, vFrames: item.vFrames, dW: item.dW, dH: item.dH } : {}) });
+      ...(packed ? { vTimes: item.vTimes, vPacked: packed, vCount: item.vTimes.length, dW: item.dW, dH: item.dH } : {}) });
   }
+}
+
+// all of a video's depth frames as one gzip-compressed Blob, and back
+async function packFrames(frames) {
+  return new Response(new Blob(frames).stream().pipeThrough(new CompressionStream('gzip'))).blob();
+}
+async function unpackFrames(blob, n, size) {
+  const buf = new Uint8Array(await new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+  if (buf.length < n * size) throw new Error('saved depth is incomplete');
+  return Array.from({ length: n }, (_, i) => buf.subarray(i * size, (i + 1) * size));
 }
 
 // ======================================================================
@@ -1771,7 +1783,7 @@ function addVideo({ file = null, url = null, hls = false, kind = 'manual', label
   item.hls = hls || isHlsUrl(url);
   item.file = file;
   item.selectWhenReady = doSelect;
-  if (depth?.vFrames?.length) Object.assign(item, depth);
+  if (depth?.vFrames?.length || depth?.vPacked) Object.assign(item, depth);
   evict();
   if (lazy) { item.status = 'idle'; updateThumb(item); updateCounts(); return item; } // restored: loads when you open it
   startVideo(item);
@@ -1780,9 +1792,17 @@ function addVideo({ file = null, url = null, hls = false, kind = 'manual', label
 function startVideo(item) {
   item.status = 'loading'; updateThumb(item);
   if (item.selectWhenReady) setStatus('Loading video…');
+  if (item.vPacked && !item.vFrames) { // saved depth: unpack it first
+    unpackFrames(item.vPacked, item.vCount, item.dW * item.dH)
+      .then((fr) => { item.vFrames = fr; item.vPacked = null; })
+      .catch((e) => { console.warn('[depth3d] saved video depth unusable', e); item.vPacked = null; item.vTimes = null; })
+      .then(() => startVideo(item));
+    return;
+  }
   const v = item.video || (item.video = document.createElement('video'));
   v.crossOrigin = 'anonymous'; v.playsInline = true; v.preload = 'auto';
   v.loop = !!item.vFrames; // preparation needs to see the end of the video
+  v.playbackRate = 1;
   v.onloadeddata = () => onVideoLoaded(item);
   v.onerror = () => onVideoError(item);
   v.onplay = v.onpause = updateCounts;
@@ -1805,6 +1825,25 @@ async function attachSource(item, viaProxy = false) {
     h.loadSource(item.url); h.attachMedia(v);
     return;
   }
+  // Download the whole file first when the host allows it: preparing depth seeks back and forth a lot,
+  // and a local copy seeks instantly and reliably. If that fails, stream it as before.
+  if (!viaProxy && !item.dlUrl && !item.noDl) {
+    try {
+      if (items[current] === item) setStatus('Downloading video…');
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 120000);
+      const r = await fetch(item.url, { mode: 'cors', credentials: 'omit', signal: ctl.signal });
+      const len = +r.headers.get('content-length') || 0;
+      if (r.ok && len < 1.5e9) {
+        let b = await r.blob();
+        clearTimeout(timer);
+        if (b.size > 1000) {
+          if (!b.type.startsWith('video/')) b = new Blob([b], { type: 'video/mp4' });
+          item.dlUrl = URL.createObjectURL(b);
+        }
+      } else clearTimeout(timer);
+    } catch {}
+  }
+  if (item.dlUrl && !item.noDl && !viaProxy) { v.src = item.dlUrl; return; }
   v.src = item.url;
 }
 function failVideo(item, msg) {
@@ -1814,6 +1853,7 @@ function failVideo(item, msg) {
 }
 async function onVideoError(item) {
   if (item.status === 'error' || item._recovering || !items.includes(item)) return;
+  if (item.dlUrl && !item.noDl) { item.noDl = true; item.video.src = item.url; return; } // the downloaded copy didn't play: stream the link instead
   if (item.file) return failVideo(item, item.triedProxy ? "the proxy didn't return a playable video (the site may block proxies)" : 'this video file could not be decoded');
   if (!item.triedProxy && proxyList().length) {
     item.triedProxy = true; item._recovering = true;
@@ -1863,10 +1903,13 @@ async function processVideo(item) {
   if (!v || !items.includes(item)) return;
   item.status = 'processing'; updateThumb(item);
   if (!item.prep) {
-    const s = Math.min(1, p.video / Math.max(v.videoWidth, v.videoHeight));
-    const w = Math.max(2, Math.round(v.videoWidth * s)), h = Math.max(2, Math.round(v.videoHeight * s));
-    const fps = Math.min(p.fps, Math.floor(VIDEO_MEM_BUDGET / (w * h)) / v.duration);
-    item.prep = { w, h, fps, next: 0, times: [], frames: [], los: [], his: [], queue: [], rate: 1, gen: 0, t0: performance.now(), busyMs: 0, done: 0, seq: null };
+    const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 600, vw = v.videoWidth, vh = v.videoHeight;
+    let s = Math.min(1, p.video / Math.max(vw, vh));
+    while (Math.round(vw * s) * Math.round(vh * s) * p.fps * dur > VIDEO_MEM_BUDGET && Math.max(vw, vh) * s > 320) s *= 0.9;
+    const w = Math.max(2, Math.round(vw * s)), h = Math.max(2, Math.round(vh * s));
+    const fps = Math.min(p.fps, VIDEO_MEM_BUDGET / (w * h) / dur);
+    item.prep = { w, h, fps, next: 0, times: [], frames: [], los: [], his: [], queue: [], rate: 1, gen: 0, t0: performance.now(), busyMs: 0, done: 0, seq: null,
+      lastT: 0, prevT: null, prevPF: null, frameDur: Infinity, step: false, stepping: false, stepAt: 0, stepMiss: 0 };
     // with a PC video model the frames go to the PC and depth for the whole video comes back at the end
     const vid = pc.usable() ? pc.videoId() : null;
     if (vid) {
@@ -1878,23 +1921,65 @@ async function processVideo(item) {
       } catch (e) { pc.fail(e); }
     }
     if (fps < p.fps * 0.98) setStatus(`Long video: preparing depth at ${fps.toFixed(1)} frames per second so it fits in memory.`);
+    else if (Math.max(w, h) < Math.min(p.video, Math.max(vw, vh)) - 1) setStatus(`Long video: depth at ${w}×${h} so every frame fits in memory.`);
     v.muted = true; v.loop = false; v.pause(); v.currentTime = 0;
     await new Promise((r) => { v.onseeked = () => { v.onseeked = null; r(); }; setTimeout(r, 1500); });
   }
   const P = item.prep, gen = ++P.gen;
   let ended = false;
   v.onended = () => { ended = true; };
+  const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity;
+  const goBack = (time) => {
+    P.prevT = null; P.prevPF = null; P.seeking = true;
+    v.pause();
+    v.onseeked = () => { v.onseeked = null; P.seeking = false; if (P.gen === gen && !P.step) v.play().catch(() => {}); };
+    v.currentTime = time;
+  };
+  // frame-by-frame mode: seek to the next frame we want and wait for it (slow, but never skips)
+  const stepNext = () => {
+    const d = isFinite(P.frameDur) ? P.frameDur : 1 / P.fps;
+    const target = Math.max(P.next, P.lastT + d) + 0.5 * d;
+    if (target >= dur - 0.001) { ended = true; return; }
+    P.stepping = true; P.stepAt = performance.now();
+    v.currentTime = target;
+  };
   // decode side: grab a small frame at each sample time; pause decoding if the model falls behind
   const onFrame = (_now, meta) => {
     if (item.prep !== P || P.gen !== gen) return;
     const t = meta.mediaTime;
+    if (!P.started) {
+      // the opening frames can go by before the first callback: start over from the beginning once
+      P.started = true;
+      if (t > 0.02 && !P.times.length && !P.queue.length) { goBack(0); v.requestVideoFrameCallback(onFrame); return; }
+    }
+    if (P.prevT !== null && t > P.prevT) {
+      const dt = t - P.prevT;
+      if (meta.presentedFrames - P.prevPF === 1) P.frameDur = Math.min(P.frameDur, dt); // the video's own frame length
+      const skipped = meta.presentedFrames - P.prevPF > 1 || dt > 1.6 * P.frameDur;
+      if (!P.step && skipped && t > P.next + 0.5 * Math.max(1 / P.fps, isFinite(P.frameDur) ? P.frameDur : 0)) {
+        // frames we wanted went by unseen: play slower and go back for them; still missing them
+        // at a quarter speed means this device can't keep up, so step through frame by frame
+        P.prevT = null; P.prevPF = null;
+        if (P.rate > 0.26) { P.rate /= 2; v.playbackRate = P.rate; goBack(P.lastT); }
+        else { P.step = true; v.pause(); if (P.lastT > 0) { P.stepping = true; P.stepAt = performance.now(); v.currentTime = P.lastT; } else stepNext(); }
+        v.requestVideoFrameCallback(onFrame);
+        return;
+      }
+    }
+    P.stepping = false; P.stepMiss = 0;
+    P.prevT = t; P.prevPF = meta.presentedFrames;
     if (t + 0.001 >= P.next) {
-      P.next = t + 0.999 / P.fps;
+      P.next = t + 0.999 / P.fps; P.lastT = t;
       P.queue.push(createImageBitmap(v, { resizeWidth: P.seq ? P.sw : P.w, resizeHeight: P.seq ? P.sh : P.h, resizeQuality: P.seq ? 'high' : 'medium' }).then((bmp) => ({ t, bmp }), () => null));
       if (P.queue.length >= VIDEO_BATCH * 2) v.pause();
     }
+    if (P.step && P.queue.length < VIDEO_BATCH * 2) stepNext();
     v.requestVideoFrameCallback(onFrame);
   };
+  if (!P.times.length && !P.queue.length && P.next === 0 && v.currentTime < 0.001 && v.readyState >= 2) {
+    P.started = true; P.lastT = 0; P.next = 0.999 / P.fps;
+    P.queue.push(createImageBitmap(v, { resizeWidth: P.seq ? P.sw : P.w, resizeHeight: P.seq ? P.sh : P.h, resizeQuality: P.seq ? 'high' : 'medium' }).then((bmp) => ({ t: 0, bmp }), () => null));
+  }
   v.requestVideoFrameCallback(onFrame);
   v.playbackRate = P.rate;
   v.play().catch(() => {});
@@ -1904,18 +1989,17 @@ async function processVideo(item) {
       if (P.queue.length) {
         // take whatever frames are ready (up to a batch) and run them through the model together
         const got = (await Promise.all(P.queue.splice(0, Math.min(VIDEO_BATCH, P.queue.length)))).filter(Boolean);
-        if (v.paused && !ended && P.queue.length < VIDEO_BATCH) v.play().catch(() => {});
+        if (v.paused && !ended && !P.seeking && P.queue.length < VIDEO_BATCH) { if (!P.step) v.play().catch(() => {}); else if (!P.stepping) stepNext(); }
         if (!got.length) continue;
         const t0 = performance.now();
         if (P.seq) {
-          try { await P.seq.add(got.map((x) => x.bmp)); }
+          try { await P.seq.add(got.map((x) => x.bmp), got.map((x) => x.t)); }
           catch (e) { pc.fail(e); P.gen++; v.pause(); item.prep = null; return processVideo(item); } // PC gone: start over on the headset
           P.busyMs += performance.now() - t0;
           got.forEach((x) => P.times.push(x.t)); P.done += got.length;
           const frac = clamp(got[got.length - 1].t / v.duration, 0, 1);
           item.progress = `to PC ${Math.round(frac * 100)}%`; updateThumb(item);
           if (items[current] === item) setStatus(`Sending video frames to the PC: ${Math.round(frac * 100)}%`);
-          if (P.queue.length === 0 && P.rate < 4) { P.rate = Math.min(4, P.rate * 1.25); v.playbackRate = P.rate; }
           if (pending.manual.length) { P.gen++; v.pause(); item.status = 'queued'; pending.manual.push(item); updateThumb(item); return; }
           continue;
         }
@@ -1931,17 +2015,20 @@ async function processVideo(item) {
         item.progress = `${Math.round(frac * 100)}%${left > 1 ? ` · ${fmtTime(left)} left` : ''}`;
         updateThumb(item);
         if (items[current] === item) { showPrepDepth(item, r.data); setStatus(`Preparing 3D video: ${item.progress}`); }
-        // the model is waiting on frames: decode faster (muted playback up to 4×)
-        if (P.queue.length === 0 && P.rate < 4) { P.rate = Math.min(4, P.rate * 1.25); v.playbackRate = P.rate; }
         // let pasted stills jump the queue, then carry on from here
         if (pending.manual.length) { P.gen++; v.pause(); item.status = 'queued'; pending.manual.push(item); updateThumb(item); return; }
         continue;
       }
-      if (ended || v.ended) break;
-      if (v.paused && !document.hidden) v.play().catch(() => {});
+      if (ended || (v.ended && !P.step)) break;
+      if (P.step) {
+        // a seek that produced no new frame (end of the video, or a frame shorter than we thought): move on
+        if (P.stepping && performance.now() - P.stepAt > 1500) { P.stepping = false; P.lastT += isFinite(P.frameDur) ? P.frameDur : 1 / P.fps; if (++P.stepMiss > 3) ended = true; }
+        if (!P.stepping && !ended && P.queue.length < VIDEO_BATCH) stepNext();
+      } else if (v.paused && !P.seeking && !document.hidden) v.play().catch(() => {});
       await sleep(25);
     }
     P.gen++;
+    await fillMissedFrames(item, P, v, p);
     if (P.seq) {
       try {
         item.progress = 'on the PC'; updateThumb(item);
@@ -1958,6 +2045,62 @@ async function processVideo(item) {
     item.prep = null;
     failVideo(item, 'preparing failed: ' + (e?.message || e));
   }
+}
+// After the capture pass: find frames it missed (gaps longer than the video's own frame length),
+// seek to each one and add it, then put everything in time order. Slow, but nothing is left out.
+async function fillMissedFrames(item, P, v, p) {
+  const T = P.times.slice().sort((a, b) => a - b);
+  let d = Infinity;
+  for (let i = 1; i < T.length; i++) { const g = T[i] - T[i - 1]; if (g > 1e-4) d = Math.min(d, g); }
+  if (!isFinite(d) || !isFinite(v.duration)) return;
+  const step = Math.max(d, 1 / P.fps), want = [];
+  let prev = -step;
+  for (const t of [...T, v.duration]) {
+    while (t - prev > step * 1.5 + 1e-4 && want.length < 5000) { prev += step; if (prev < v.duration - d * 0.5) want.push(prev); }
+    prev = t;
+  }
+  if (!want.length) return;
+  const have = new Set(T.map((t) => Math.round(t * 1e4)));
+  const W = P.seq ? P.sw : P.w, H = P.seq ? P.sh : P.h;
+  v.pause();
+  const grabAt = (time) => new Promise((resolve) => {
+    let done = false;
+    const finish = (x) => { if (!done) { done = true; resolve(x); } };
+    v.requestVideoFrameCallback((_n, meta) => {
+      createImageBitmap(v, { resizeWidth: W, resizeHeight: H, resizeQuality: P.seq ? 'high' : 'medium' })
+        .then((bmp) => finish({ t: meta.mediaTime, bmp }), () => finish(null));
+    });
+    v.currentTime = time;
+    setTimeout(() => finish(null), 3000);
+  });
+  let added = 0, fails = 0;
+  for (let i = 0; i < want.length && fails < 4; i += VIDEO_BATCH) {
+    if (!items.includes(item)) return;
+    const got = [];
+    for (const w of want.slice(i, i + VIDEO_BATCH)) {
+      if (fails >= 4) break; // this video can't seek (some streams): keep what we have
+      const g = await grabAt(w + 0.5 * d);
+      if (!g) { fails++; continue; }
+      fails = 0;
+      const key = Math.round(g.t * 1e4);
+      if (have.has(key)) { g.bmp.close(); continue; }
+      have.add(key); got.push(g);
+    }
+    if (!got.length) continue;
+    if (items[current] === item) setStatus(`Filling in frames the first pass missed: ${Math.min(want.length, i + VIDEO_BATCH)}/${want.length}`);
+    if (P.seq) await P.seq.add(got.map((x) => x.bmp), got.map((x) => x.t));
+    else {
+      const rs = await engine.depthBatch(got.map((x) => x.bmp), { size: p.vsize });
+      rs.forEach((r, k) => { P.frames.push(r.data); P.los.push(r.lo); P.his.push(r.hi); });
+    }
+    got.forEach((x) => P.times.push(x.t));
+    added += got.length;
+  }
+  // everything in time order
+  const order = P.times.map((t, i) => i).sort((a, b) => P.times[a] - P.times[b]);
+  P.times = order.map((i) => P.times[i]);
+  if (!P.seq) { P.frames = order.map((i) => P.frames[i]); P.los = order.map((i) => P.los[i]); P.his = order.map((i) => P.his[i]); }
+  P.filled = added;
 }
 function finishVideo(item) {
   const P = item.prep, n = P.frames.length, v = item.video;
@@ -1980,18 +2123,17 @@ function finishVideo(item) {
     const f = P.frames[i];
     for (let k = 0; k < f.length; k++) f[k] = lut[f[k]];
   }
-  // 2) gentle temporal smoothing with the neighbours on both sides (1-2-1), which removes flicker without lag
-  if (n > 2) {
-    const t0 = performance.now();
-    const simd = smoothFrames(P.frames);
-    diag['Video smoothing'] = `${n} frames in ${(performance.now() - t0).toFixed(1)} ms (${simd ? 'WebAssembly SIMD' : 'JavaScript'})`; renderDiag();
+  // 2) line each frame up with the one before it (as GIFs do), then smooth over time (1-2-1)
+  if (n > 1) {
+    const st = stabilizeFrames(P.frames);
+    diag['Video steadying'] = `${n} frames lined up${st.cuts ? ` (${st.cuts} scene change${st.cuts > 1 ? 's' : ''})` : ''} and smoothed in ${st.ms.toFixed(1)} ms`; renderDiag();
   }
   }
   item.vTimes = Float64Array.from(P.times);
   item.vFrames = P.frames;
   item.quality = P.steady ? qualityTag(true, P.seqLabel) : qualityTag();
   const secs = (performance.now() - P.t0) / 1000;
-  diag['Video/GIF depth'] = `video: ${n} depth frames (${P.fps.toFixed(1)}/s of video) in ${fmtTime(secs)}, ${Math.round(P.busyMs / n)} ms each`; renderDiag();
+  diag['Video/GIF depth'] = `video: ${n} depth frames (every frame, up to ${Math.round(P.fps)}/s), ${item.dW}×${item.dH}, in ${fmtTime(secs)}, ${Math.round(P.busyMs / n)} ms each${P.step ? ', read frame by frame to catch every one' : P.rate < 1 ? `, read at ${P.rate}× speed to catch every frame` : ''}${P.filled ? `, ${P.filled} filled in afterwards` : ''}`; renderDiag();
   item.prep = null; item.progress = '';
   item.status = 'ready';
   v.loop = true; v.muted = false; v.playbackRate = 1; v.onended = null;
@@ -2047,7 +2189,14 @@ function showPrepDepth(item, data) {
 function updateVideoDepth() {
   const it = items[current];
   if (it?.type !== 'video' || !it.tex || !it.vFrames || it.prep || it.tex.depth === flatDepth) return;
-  const T = it.vTimes, t = it.video.currentTime, n = T.length;
+  if (!it._rvfc && it.video.requestVideoFrameCallback) {
+    // the exact time of the frame being shown, so its own depth frame goes with it
+    it._rvfc = true;
+    const cb = (_now, meta) => { it._mt = meta.mediaTime; if (it.video && items.includes(it)) it.video.requestVideoFrameCallback(cb); else it._rvfc = false; };
+    it.video.requestVideoFrameCallback(cb);
+  }
+  const vt = it.video.currentTime, mt = it._mt;
+  const T = it.vTimes, t = mt !== undefined && Math.abs(mt - vt) < 0.25 ? mt : vt, n = T.length;
   let i0 = 0, f = 0;
   if (t >= T[n - 1]) i0 = n - 1;
   else if (t > T[0]) {
@@ -2305,6 +2454,7 @@ function removeItem(item, { forget = true } = {}) {
   item.hlsInst?.destroy();
   if (item.video) { item.video.pause(); item.video.removeAttribute('src'); item.video.load(); }
   if (item.objectUrl) URL.revokeObjectURL(item.objectUrl);
+  if (item.dlUrl) URL.revokeObjectURL(item.dlUrl);
   item.el?.remove();
   items.splice(idx, 1);
   if (forget && item.key) store.del(item.key);
@@ -2410,7 +2560,7 @@ function updateThumb(item) {
     processing: item.type === 'anim' ? `depth ${item.progress || '…'}` : item.type === 'video' ? `preparing 3D ${item.progress || '…'}` : 'estimating depth…',
     queued: item.progress ? `waiting · ${item.progress}` : item.type === 'video' ? 'waiting to prepare 3D' : 'waiting',
     loading: item.progress || 'loading…',
-    idle: item.vFrames ? '3D ready · tap to load' : 'tap to load',
+    idle: item.vFrames || item.vPacked ? '3D ready · tap to load' : 'tap to load',
     error: 'error: ' + item.error,
   };
   st.textContent = (text[item.status] || item.status) + (item.status === 'ready' && item.quality ? ` · ${item.quality}` : '') + (item.upProgress ? ` · upscaling ${item.upProgress}` : '');
@@ -3613,7 +3763,8 @@ if (location.hash === '#from-reddit' && window.opener) {
     for (const rec of recs.slice(-MAX_ITEMS)) {
       if (rec.type === 'video') {
         const it = addVideo({ url: rec.url, file: rec.file || null, hls: rec.hls, label: rec.label, key: rec.key, ts: rec.ts, select: false, lazy: true,
-          depth: rec.vFrames ? { vTimes: rec.vTimes, vFrames: rec.vFrames, dW: rec.dW, dH: rec.dH } : null });
+          depth: rec.vFrames ? { vTimes: rec.vTimes, vFrames: rec.vFrames, dW: rec.dW, dH: rec.dH }
+            : rec.vPacked ? { vTimes: rec.vTimes, vPacked: rec.vPacked, vCount: rec.vCount, dW: rec.dW, dH: rec.dH } : null });
         it.thumb = rec.thumb; it.quality = rec.quality; updateThumb(it);
         if (rec.thumb) createImageBitmap(rec.thumb).then((b) => { drawThumb(it, b, b.width, b.height); b.close(); }).catch(() => {});
         continue;
